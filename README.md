@@ -1,6 +1,6 @@
-# Realme C35 (RMX3511) — Bare-Metal XNU Port
+# Realme C35 (RMX3511) Bare-Metal XNU Port
 
-## Hardware Profile (Stage 1 Verified)
+## Hardware Profile (Stage 1)
 - **SoC:** Unisoc Tiger T616 (`ums9230`), 6x Cortex-A55 + 2x Cortex-A75 (ARMv8.2-A, plain `arm64`)
 - **Boot EL:** `EL2` (`CurrentEL = 0x2`)
 - **Arch Timer:** `26 MHz` (`CNTFRQ_EL0 = 0x018cba80`), Virtual PPI 11 / NS Phys PPI 14
