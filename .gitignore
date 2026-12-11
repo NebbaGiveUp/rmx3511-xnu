@@ -1,0 +1,15 @@
+# Build outputs & raw dumps (never commit)
+*.img
+*.bin
+*.elf
+*.o
+*.a
+*.dtb
+*.log
+*.zip
+*.gz
+*.exe
+*.dll
+BUILD/
+build/
+out/
