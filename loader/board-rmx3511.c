@@ -6,51 +6,568 @@
 #include <lib/simplefb.h>
 #include <lib/debug.h>
 
+extern const uint8_t kernel[];
+extern const uint8_t dtb[];
+
 #define READ_SYSREG(reg) ({ uint64_t _v; __asm__ volatile("mrs %0, " #reg : "=r" (_v)); _v; })
+
+#define KERNEL_VIRT_BASE   0xFFFFFFF004000000ULL
+#define PHYS_BASE          0x100000000ULL
+#define WIN_SIZE           0x7E000000ULL
+#define PAGE_SIZE_MAX      0x4000ULL
+#define DT_MAX_SIZE        0x10000ULL
+#define PANIC_LOG_RESERVE  0x100000ULL
+#define PANIC_LOG_SIZE     0x80000U
+#define PANIC_LOG_BASE     (PHYS_BASE + WIN_SIZE - PANIC_LOG_RESERVE)
+#define NVRAM_BANK_SIZE    0x2000U
+#define BOOT_LINE_LENGTH   1024U
+
+#define IO_BASE            0x10000000ULL
+#define IO_SIZE            0x60000000ULL
+#define GIC_DIST           0x10000000ULL
+#define GIC_REDIST         0x10040000ULL
+#define FB_BASE            0x9E000000ULL
+#define FB_WIDTH           1080U
+#define FB_HEIGHT          2408U
+#define FB_STRIDE          (FB_WIDTH * 4U)
+
+#define MH_MAGIC_64        0xFEEDFACFU
+#define LC_UNIXTHREAD      0x5U
+#define LC_SEGMENT_64      0x19U
+
+struct boot_video {
+uint64_t v_baseAddr, v_display, v_rowBytes, v_width, v_height, v_depth;
+};
+
+struct boot_args {
+uint16_t revision;
+uint16_t version;
+uint64_t virtBase;
+uint64_t physBase;
+uint64_t memSize;
+uint64_t topOfKernelData;
+struct boot_video video;
+uint32_t machineType;
+uint64_t deviceTreeP;
+uint32_t deviceTreeLength;
+char commandLine[BOOT_LINE_LENGTH];
+uint64_t bootFlags;
+uint64_t memSizeActual;
+};
+
+struct mach_header_64 {
+uint32_t magic, cputype, cpusubtype, filetype, ncmds, sizeofcmds, flags, reserved;
+};
+
+struct load_command {
+uint32_t cmd, cmdsize;
+};
+
+struct segment_command_64 {
+uint32_t cmd, cmdsize;
+char segname[16];
+uint64_t vmaddr, vmsize, fileoff, filesize;
+uint32_t maxprot, initprot, nsects, flags;
+};
+
+struct dt_writer {
+uint8_t *base, *cur, *end;
+uint32_t *counts[16];
+int depth;
+int overflow;
+};
+
+/* Kept in .bss because uniLoader stack is 4 KB */
+static uint8_t nvram_image[NVRAM_BANK_SIZE];
+static uint32_t dt_spare[2];
+
+static void xnu_memset(void *dst, uint8_t val, uint64_t n)
+{
+uint8_t *p = (uint8_t *)dst;
+if (val == 0 && (((uintptr_t)p & 7U) == 0)) {
+uint64_t *q = (uint64_t *)p;
+while (n >= 8) {
+*q++ = 0;
+n -= 8;
+}
+p = (uint8_t *)q;
+}
+while (n--)
+*p++ = val;
+}
+
+static void xnu_memcpy(void *dst, const void *src, uint64_t n)
+{
+uint8_t *d = (uint8_t *)dst;
+const uint8_t *s = (const uint8_t *)src;
+if ((((uintptr_t)d | (uintptr_t)s) & 7U) == 0) {
+uint64_t *dq = (uint64_t *)d;
+const uint64_t *sq = (const uint64_t *)s;
+while (n >= 8) {
+*dq++ = *sq++;
+n -= 8;
+}
+d = (uint8_t *)dq;
+s = (const uint8_t *)sq;
+}
+while (n--)
+*d++ = *s++;
+}
+
+static uint32_t xnu_strlen(const char *s)
+{
+uint32_t n = 0;
+while (s[n])
+n++;
+return n;
+}
 
 static void hex64(uint64_t val, char out[19])
 {
 static const char hex[] = "0123456789abcdef";
 out[0] = hex[0];
-out[1] = "x"[0];
+out[1] = 0x78; /* x */
 for (int i = 0; i < 16; i++)
 out[2 + i] = hex[(val >> (60 - i * 4)) & 0xf];
 out[18] = 0;
 }
 
-static void print_reg(const char *name, uint64_t val)
+static void print_hex(const char *label, uint64_t val)
 {
 char buf[19];
 hex64(val, buf);
-printk(KERN_INFO, "[probe] %s = %s\n", name, buf);
+printk(KERN_INFO, "[xnu] %s = %s\n", label, buf);
+}
+
+static int dt_room(struct dt_writer *w, uint64_t n)
+{
+if (!w->overflow && w->end != 0 && (uint64_t)(w->end - w->cur) < n)
+w->overflow = 1;
+return !w->overflow;
+}
+
+static void dt_prop(struct dt_writer *w, const char *name, const void *data, uint32_t len)
+{
+uint32_t pad = (len + 3U) & ~3U;
+if (!dt_room(w, 36ULL + pad))
+return;
+xnu_memset(w->cur, 0, 32);
+xnu_memcpy(w->cur, name, xnu_strlen(name));
+*(uint32_t *)(w->cur + 32) = len;
+xnu_memset(w->cur + 36, 0, pad);
+if (len > 0)
+xnu_memcpy(w->cur + 36, data, len);
+w->cur += 36U + pad;
+w->counts[w->depth - 1][0]++;
+}
+
+static void dt_prop_str(struct dt_writer *w, const char *name, const char *value)
+{
+dt_prop(w, name, value, xnu_strlen(value) + 1U);
+}
+
+static void dt_prop_u32(struct dt_writer *w, const char *name, uint32_t value)
+{
+dt_prop(w, name, &value, sizeof(value));
+}
+
+static void dt_prop_u64(struct dt_writer *w, const char *name, uint64_t value)
+{
+dt_prop(w, name, &value, sizeof(value));
+}
+
+static void dt_prop_padded(struct dt_writer *w, const char *name, const char *value, uint32_t size)
+{
+uint8_t field[64];
+xnu_memset(field, 0, sizeof(field));
+xnu_memcpy(field, value, xnu_strlen(value));
+dt_prop(w, name, field, size);
+}
+
+static void dt_begin(struct dt_writer *w, const char *name)
+{
+if (w->depth > 0)
+w->counts[w->depth - 1][1]++;
+if (!dt_room(w, 8)) {
+w->counts[w->depth++] = dt_spare;
+return;
+}
+w->counts[w->depth++] = (uint32_t *)w->cur;
+xnu_memset(w->cur, 0, 8);
+w->cur += 8;
+dt_prop_str(w, "name", name);
+}
+
+static void dt_end(struct dt_writer *w)
+{
+w->depth--;
+}
+
+static void nvram_chrp_header(uint8_t *h, uint8_t sig, uint32_t bytes, const char *name)
+{
+uint16_t blocks = (uint16_t)(bytes / 16U);
+uint16_t sum;
+xnu_memset(h, 0, 16);
+h[0] = sig;
+h[2] = (uint8_t)blocks;
+h[3] = (uint8_t)(blocks >> 8);
+xnu_memcpy(h + 4, name, xnu_strlen(name));
+sum = h[0];
+for (int i = 2; i < 16; i++)
+sum += h[i];
+while (sum > 0xffU)
+sum = (sum & 0xffU) + (sum >> 8);
+h[1] = (uint8_t)sum;
+}
+
+static void build_nvram_image(uint8_t *image)
+{
+uint32_t lo = 1, hi = 0, generation = 1;
+xnu_memset(image, 0, NVRAM_BANK_SIZE);
+nvram_chrp_header(image, 0x5a, 0x20, "nvram");
+nvram_chrp_header(image + 0x20, 0x70, NVRAM_BANK_SIZE - 0x20, "common");
+xnu_memcpy(image + 20, &generation, 4);
+for (uint32_t i = 20; i < NVRAM_BANK_SIZE; i++) {
+lo = (lo + image[i]) % 65521U;
+hi = (hi + lo) % 65521U;
+}
+uint32_t adler = (hi << 16) | lo;
+xnu_memcpy(image + 16, &adler, 4);
+}
+
+static void flush_dcache_range(uint64_t start, uint64_t end)
+{
+uint64_t p = start & ~63ULL;
+for (; p < end; p += 64ULL)
+__asm__ volatile("dc civac, %0" :: "r" (p) : "memory");
+__asm__ volatile("dsb sy" ::: "memory");
+}
+
+__attribute__((noreturn)) static void drop_el2_and_jump(uint64_t entry_pa, uint64_t ba_pa)
+{
+__asm__ volatile(
+"msr daifset, #0xf\n"
+"mrs x2, CurrentEL\n"
+"lsr x2, x2, #2\n"
+"cmp x2, #2\n"
+"b.ne 2f\n"
+/* Configure EL2 for AArch64 EL1 execution */
+"mov x3, #(1 << 31)\n"
+"msr hcr_el2, x3\n"
+"mov x3, #3\n"
+"msr cnthctl_el2, x3\n"
+"msr cntvoff_el2, xzr\n"
+"mov x3, #0x33ff\n"
+"msr cptr_el2, x3\n"
+"msr hstr_el2, xzr\n"
+"mrs x3, mpidr_el1\n"
+"msr vmpidr_el2, x3\n"
+"mrs x3, midr_el1\n"
+"msr vpidr_el2, x3\n"
+/* Unlock GICv3 system registers for EL1 if present */
+"mrs x3, id_aa64pfr0_el1\n"
+"ubfx x3, x3, #24, #4\n"
+"cbz x3, 1f\n"
+"mrs x3, s3_4_c12_c9_5\n"
+"orr x3, x3, #0xf\n"
+"msr s3_4_c12_c9_5, x3\n"
+"isb\n"
+"msr s3_4_c12_c11_0, xzr\n"
+"1:\n"
+/* Clean EL1 state: MMU off, caches off, FP/SIMD enabled */
+"ldr x3, =0x30d00800\n"
+"msr sctlr_el1, x3\n"
+"mov x3, #(3 << 20)\n"
+"msr cpacr_el1, x3\n"
+"mov x3, #0x3c5\n"
+"msr spsr_el2, x3\n"
+"msr elr_el2, %0\n"
+"ic iallu\n"
+"dsb sy\n"
+"isb\n"
+"mov x0, %1\n"
+"mov x1, xzr\n"
+"mov x2, xzr\n"
+"mov x3, xzr\n"
+"eret\n"
+"2:\n"
+"mrs x3, sctlr_el1\n"
+"bic x3, x3, #0x1\n"
+"bic x3, x3, #0x4\n"
+"bic x3, x3, #0x1000\n"
+"msr sctlr_el1, x3\n"
+"ic iallu\n"
+"dsb sy\n"
+"isb\n"
+"mov x0, %1\n"
+"br %0\n"
+:: "r" (entry_pa), "r" (ba_pa) : "x0", "x1", "x2", "x3", "memory"
+);
+__builtin_unreachable();
 }
 
 static int rmx3511_late_init(void)
 {
-volatile uint32_t *fb = (volatile uint32_t *)0x9e000000UL;
-for (uint32_t i = 0; i < 1080 * 120; i++)
-fb[i] = 0xff00ff00u;
+volatile uint32_t *fb = (volatile uint32_t *)(uintptr_t)FB_BASE;
+for (uint32_t i = 0; i < FB_WIDTH * 40; i++)
+fb[i] = 0xff0088ffU;
 __asm__ volatile("dsb sy" ::: "memory");
 
-printk(KERN_INFO, "\n\n\n\n\n\n=== RMX3511 XNU STAGE 1 PROBE ===\n");
-print_reg("CurrentEL     ", READ_SYSREG(currentel) >> 2);
-print_reg("CNTFRQ_EL0    ", READ_SYSREG(cntfrq_el0));
-print_reg("MPIDR_EL1     ", READ_SYSREG(mpidr_el1));
-print_reg("MIDR_EL1      ", READ_SYSREG(midr_el1));
-print_reg("ID_AA64MMFR0  ", READ_SYSREG(id_aa64mmfr0_el1));
-print_reg("ID_AA64ISAR1  ", READ_SYSREG(id_aa64isar1_el1));
+printk(KERN_INFO, "\n\n=== RMX3511 XNU STAGE 3 LOADER ===\n");
 
-for (;;)
-__asm__ volatile("wfe");
-return 0;
+uint64_t ksize = (uint64_t)(dtb - kernel);
+const struct mach_header_64 *mh = (const struct mach_header_64 *)kernel;
+print_hex("embedded_pa  ", (uint64_t)(uintptr_t)kernel);
+print_hex("embedded_sz  ", ksize);
+print_hex("macho_magic  ", mh->magic);
+
+if (mh->magic != MH_MAGIC_64) {
+printk(KERN_ERR, "[xnu] bad Mach-O magic! halting.\n");
+for (;;) __asm__ volatile("wfe");
+}
+
+uint64_t vm_lo = ~0ULL, vm_hi = 0, entry_va = 0;
+const struct load_command *lc = (const struct load_command *)(mh + 1);
+for (uint32_t i = 0; i < mh->ncmds; i++, lc = (const struct load_command *)((const uint8_t *)lc + lc->cmdsize)) {
+if (lc->cmd == LC_SEGMENT_64) {
+const struct segment_command_64 *sg = (const struct segment_command_64 *)lc;
+if (sg->vmsize == 0)
+continue;
+if (sg->vmaddr < vm_lo)
+vm_lo = sg->vmaddr;
+if (sg->vmaddr + sg->vmsize > vm_hi)
+vm_hi = sg->vmaddr + sg->vmsize;
+} else if (lc->cmd == LC_UNIXTHREAD) {
+const uint64_t *regs = (const uint64_t *)((const uint8_t *)lc + 16);
+entry_va = regs[32]; /* ARM_THREAD_STATE64.pc */
+}
+}
+
+print_hex("vm_lo        ", vm_lo);
+print_hex("vm_hi        ", vm_hi);
+print_hex("entry_va     ", entry_va);
+
+if (vm_lo >= vm_hi || vm_lo < KERNEL_VIRT_BASE || entry_va == 0) {
+printk(KERN_ERR, "[xnu] invalid Mach-O layout! halting.\n");
+for (;;) __asm__ volatile("wfe");
+}
+
+uint64_t slide = PHYS_BASE - KERNEL_VIRT_BASE;
+uint64_t kern_lo = vm_lo + slide;
+uint64_t kern_hi = (vm_hi + slide + PAGE_SIZE_MAX - 1ULL) & ~(PAGE_SIZE_MAX - 1ULL);
+uint64_t dt_pa = kern_hi;
+uint64_t ba_pa = dt_pa + DT_MAX_SIZE;
+uint64_t top = ba_pa + PAGE_SIZE_MAX;
+uint64_t entry_pa = entry_va + slide;
+
+printk(KERN_INFO, "[xnu] loading segments to physBase 0x100000000...\n");
+lc = (const struct load_command *)(mh + 1);
+for (uint32_t i = 0; i < mh->ncmds; i++, lc = (const struct load_command *)((const uint8_t *)lc + lc->cmdsize)) {
+if (lc->cmd != LC_SEGMENT_64)
+continue;
+const struct segment_command_64 *sg = (const struct segment_command_64 *)lc;
+if (sg->vmsize == 0)
+continue;
+uint8_t *dst = (uint8_t *)(uintptr_t)(sg->vmaddr + slide);
+xnu_memset(dst, 0, sg->vmsize);
+if (sg->filesize > 0)
+xnu_memcpy(dst, kernel + sg->fileoff, sg->filesize);
+}
+
+/* Zero panic log window */
+xnu_memset((void *)(uintptr_t)PANIC_LOG_BASE, 0, PANIC_LOG_SIZE);
+
+/* Build Apple DeviceTree */
+printk(KERN_INFO, "[xnu] building Apple DeviceTree (rmx3511 / ums9230)...\n");
+struct dt_writer w = {
+.base = (uint8_t *)(uintptr_t)dt_pa,
+.cur  = (uint8_t *)(uintptr_t)dt_pa,
+.end  = (uint8_t *)(uintptr_t)(dt_pa + DT_MAX_SIZE),
+.depth = 0,
+.overflow = 0,
+};
+
+uint64_t cntfrq = READ_SYSREG(cntfrq_el0);
+uint64_t mpidr = READ_SYSREG(mpidr_el1) & 0xFFFFFFULL;
+
+uint8_t seed[256];
+uint64_t st = READ_SYSREG(cntvct_el0) ^ 0x9e3779b97f4a7c15ULL;
+for (unsigned i = 0; i < sizeof(seed); i++) {
+st ^= st >> 12;
+st ^= st << 25;
+st ^= st >> 27;
+seed[i] = (uint8_t)((st * 0x2545F4914F6CDD1DULL) >> 56);
+}
+
+static const char root_compat[] = "rmx3511\0AppleARM";
+static const uint8_t zero16[16] = { 0 };
+static const uint8_t fake_hash[48] = { 0x42 };
+static const uint8_t fake_mac[6] = { 0x02, 0x35, 0x11, 0x00, 0x00, 0x01 };
+static const uint8_t fake_bt[6] = { 0x02, 0x35, 0x11, 0x00, 0x00, 0x02 };
+
+dt_begin(&w, "device-tree");
+dt_prop(&w, "compatible", root_compat, sizeof(root_compat));
+dt_prop_str(&w, "model", "RMX3511");
+dt_prop_str(&w, "platform-name", "ums9230");
+dt_prop_padded(&w, "serial-number", "RMX3511XNU01", 32);
+dt_prop_padded(&w, "mlb-serial-number", "RMX3511MLB000001", 32);
+dt_prop_padded(&w, "model-number", "RMX3511", 32);
+dt_prop_padded(&w, "region-info", "LL/A", 32);
+dt_prop_padded(&w, "regulatory-model-number", "RMX3511", 32);
+dt_prop_u32(&w, "#address-cells", 2);
+dt_prop_u32(&w, "#size-cells", 2);
+
+dt_begin(&w, "chosen");
+dt_prop(&w, "random-seed", seed, sizeof(seed));
+dt_prop_u64(&w, "dram-base", PHYS_BASE);
+dt_prop_u64(&w, "dram-size", WIN_SIZE);
+dt_prop_u32(&w, "debug-enabled", 1);
+dt_prop_u32(&w, "display-scale", 3);
+{
+uint32_t dsize[2] = { FB_WIDTH, FB_HEIGHT };
+dt_prop(&w, "display-size", dsize, sizeof(dsize));
+}
+dt_prop_u32(&w, "display-rotation", 0);
+dt_prop_str(&w, "psci-method", "smc");
+dt_prop_str(&w, "darwin-board", "rmx3511");
+dt_prop_u64(&w, "unique-chip-id", 0x0000351192300001ULL);
+dt_prop_u32(&w, "chip-id", 0x8015);
+dt_prop_u32(&w, "board-id", 0x06);
+dt_prop(&w, "mac-address-wifi0", fake_mac, sizeof(fake_mac));
+dt_prop(&w, "mac-address-bluetooth0", fake_bt, sizeof(fake_bt));
+dt_prop(&w, "boot-manifest-hash", fake_hash, sizeof(fake_hash));
+dt_prop(&w, "software-behavior", zero16, sizeof(zero16));
+dt_prop_str(&w, "firmware-version", "iBoot-8422.100.650");
+dt_prop_u32(&w, "certificate-production-status", 1);
+dt_prop_u32(&w, "certificate-security-mode", 1);
+dt_prop_u32(&w, "effective-production-status-ap", 1);
+dt_prop_u32(&w, "effective-security-mode-ap", 1);
+dt_prop_u32(&w, "secure-boot", 1);
+dt_prop_str(&w, "crypto-hash-method", "sha2-384");
+dt_prop_u32(&w, "security-domain", 1);
+dt_prop_u32(&w, "production-cert", 1);
+dt_prop_u32(&w, "development-cert", 0);
+dt_prop_u32(&w, "embedded-panic-log-size", PANIC_LOG_SIZE);
+build_nvram_image(nvram_image);
+dt_prop_u32(&w, "nvram-bank-size", NVRAM_BANK_SIZE);
+dt_prop_u32(&w, "nvram-bank-count", 1);
+dt_prop_u32(&w, "nvram-current-bank", 0);
+dt_prop(&w, "nvram-proxy-data", nvram_image, sizeof(nvram_image));
+dt_begin(&w, "manifest-properties");
+dt_end(&w);
+dt_begin(&w, "memory-map");
+dt_end(&w);
+dt_end(&w);
+
+dt_begin(&w, "defaults");
+dt_prop_u32(&w, "kern.vm_compressor", 2);
+dt_end(&w);
+
+dt_begin(&w, "product");
+dt_prop_str(&w, "product-name", "RMX3511");
+dt_prop_str(&w, "artwork-display-gamut", "sRGB");
+dt_begin(&w, "haptics");
+dt_end(&w);
+dt_end(&w);
+
+dt_begin(&w, "buttons");
+dt_prop_u32(&w, "home-button-type", 2);
+dt_prop_u32(&w, "opposed-power-vol-buttons", 1);
+dt_end(&w);
+
+dt_begin(&w, "options");
+dt_end(&w);
+
+{
+uint64_t pram_reg[2] = { PANIC_LOG_BASE, PANIC_LOG_SIZE };
+dt_begin(&w, "pram");
+dt_prop(&w, "reg", pram_reg, sizeof(pram_reg));
+dt_end(&w);
+}
+
+dt_begin(&w, "cpus");
+dt_begin(&w, "cpu0");
+dt_prop_str(&w, "device_type", "cpu");
+dt_prop_str(&w, "state", "running");
+dt_prop_u32(&w, "reg", (uint32_t)mpidr);
+dt_prop_u32(&w, "cpu-id", 0);
+dt_prop_u64(&w, "timebase-frequency", cntfrq);
+dt_prop_u64(&w, "fixed-frequency", cntfrq);
+dt_prop_u64(&w, "clock-frequency", 1800000000ULL);
+dt_prop_u64(&w, "bus-frequency", 100000000ULL);
+dt_prop_u64(&w, "memory-frequency", 100000000ULL);
+dt_prop_u64(&w, "peripheral-frequency", 24000000ULL);
+dt_prop_u32(&w, "small-core", 1);
+dt_prop_u32(&w, "cluster-type", 0x45); /* E */
+dt_end(&w);
+dt_end(&w);
+
+{
+uint64_t ranges[3] = { 0, IO_BASE, IO_SIZE };
+uint64_t gic_reg[4] = { GIC_DIST - IO_BASE, 0x10000ULL, GIC_REDIST - IO_BASE, 0x100000ULL };
+dt_begin(&w, "arm-io");
+dt_prop_str(&w, "device_type", "rmx3511");
+dt_prop(&w, "ranges", ranges, sizeof(ranges));
+dt_prop_u32(&w, "#address-cells", 2);
+dt_prop_u32(&w, "#size-cells", 2);
+dt_begin(&w, "gic");
+dt_prop_str(&w, "device_type", "interrupt-controller");
+dt_prop_str(&w, "compatible", "arm,gic-v3");
+dt_prop(&w, "reg", gic_reg, sizeof(gic_reg));
+dt_end(&w);
+dt_end(&w);
+}
+
+dt_end(&w);
+
+if (w.overflow) {
+printk(KERN_ERR, "[xnu] ADT overflow! halting.\n");
+for (;;) __asm__ volatile("wfe");
+}
+uint32_t dt_len = (uint32_t)(w.cur - w.base);
+
+/* Populate boot_args */
+struct boot_args *ba = (struct boot_args *)(uintptr_t)ba_pa;
+xnu_memset(ba, 0, PAGE_SIZE_MAX);
+ba->revision = 2;
+ba->version = 2;
+ba->virtBase = KERNEL_VIRT_BASE;
+ba->physBase = PHYS_BASE;
+ba->memSize = WIN_SIZE - PANIC_LOG_RESERVE;
+ba->memSizeActual = WIN_SIZE - PANIC_LOG_RESERVE;
+ba->topOfKernelData = top;
+ba->video.v_baseAddr = FB_BASE;
+ba->video.v_display = 0; /* 0 = verbose text console on framebuffer */
+ba->video.v_rowBytes = FB_STRIDE;
+ba->video.v_width = FB_WIDTH;
+ba->video.v_height = FB_HEIGHT;
+ba->video.v_depth = 32;
+ba->machineType = 0;
+ba->deviceTreeP = dt_pa - slide;
+ba->deviceTreeLength = dt_len;
+{
+static const char cmd[] = "debug=0x8 -v cpus=1 ";
+xnu_memcpy(ba->commandLine, cmd, sizeof(cmd));
+}
+
+print_hex("dt_pa        ", dt_pa);
+print_hex("dt_len       ", dt_len);
+print_hex("ba_pa        ", ba_pa);
+print_hex("top          ", top);
+print_hex("entry_pa     ", entry_pa);
+printk(KERN_INFO, "[xnu] flushing caches and dropping EL2 -> EL1...\n");
+
+flush_dcache_range(kern_lo, top);
+flush_dcache_range(PANIC_LOG_BASE, PANIC_LOG_BASE + PANIC_LOG_SIZE);
+drop_el2_and_jump(entry_pa, ba_pa);
 }
 
 static struct video_info rmx3511_fb = {
 .format = FB_FORMAT_ARGB8888,
-.width = 1080,
-.height = 2408,
+.width = FB_WIDTH,
+.height = FB_HEIGHT,
 .stride = 4,
-.address = (void *)0x9e000000
+.address = (void *)(uintptr_t)FB_BASE
 };
 
 static const struct device rmx3511_devices[] = {
