@@ -104,6 +104,30 @@ PY
         for job in demo thermald; do cp "$US/launchd/$job.plist" "$W/root/LaunchDaemons/com.hakios.$job.plist"; done
         DARWIN_JOBS="com.apple.notifyd com.apple.cfprefsd.xpc.daemon com.apple.cfprefsd.xpc.daemon.system com.apple.logd com.apple.syslogd com.apple.distnoted.xpc.daemon com.apple.diagnosticd com.apple.fseventsd com.apple.containermanagerd com.apple.containermanagerd.system com.apple.runningboardd com.apple.backboardd com.apple.mobile.usermanagerd com.apple.mobilegestalt.xpc com.apple.lsd com.apple.powerd com.apple.analyticsd com.apple.logd_helper com.apple.iconservices.iconservicesagent com.apple.pluginkit.pkd com.apple.SpringBoard com.apple.wifid"
         OSLOG="${OSLOG:-com.apple.backboardd}" python3 "$US/mkjobs.py" --rest "$IOS_DIR/rootfs" "$W/root/LaunchDaemons" $DARWIN_JOBS
+
+        mkdir -p "$W/root/xpc"
+        for f in extensions.plist extensions.plist.sig launchd.plist.sig; do
+            if [ -f "$IOS_DIR/rootfs/System/Library/xpc/$f" ]; then
+                cp "$IOS_DIR/rootfs/System/Library/xpc/$f" "$W/root/xpc/$f"
+            fi
+        done
+        if [ -f "$IOS_DIR/rootfs/System/Library/xpc/launchd.plist" ]; then
+            python3 - "$IOS_DIR/rootfs/System/Library/xpc/launchd.plist" "$W/root/LaunchDaemons" "$W/root/xpc/launchd.plist" <<'PY'
+import os, plistlib, sys
+
+src_plist, jobs_dir, out_plist = sys.argv[1], sys.argv[2], sys.argv[3]
+with open(src_plist, "rb") as f:
+    cache = plistlib.load(f)
+daemons = {}
+for name in sorted(os.listdir(jobs_dir)):
+    if name.endswith(".plist"):
+        with open(os.path.join(jobs_dir, name), "rb") as jf:
+            daemons["/System/Library/LaunchDaemons/" + name] = plistlib.load(jf)
+cache["LaunchDaemons"] = daemons
+with open(out_plist, "wb") as f:
+    plistlib.dump(cache, f, fmt=plistlib.FMT_BINARY)
+PY
+        fi
     fi
 
     if [ -f "$REPO_DIR/out/novatek_tm_fw.bin" ]; then

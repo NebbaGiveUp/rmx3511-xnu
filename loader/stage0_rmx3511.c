@@ -29,6 +29,17 @@ main(int argc, char **argv, char **envp)
     } else {
         chdir("/");
         printf("stage0-rmx3511: root switched to /dev/ufs_my_preload, md0 on /hakios\n");
+        {
+            int xpc_fd = open("/hakios/xpc/launchd.plist", O_RDONLY, 0);
+            if (xpc_fd >= 0) {
+                close(xpc_fd);
+                if (mount("bindfs", "/System/Library/xpc", MNT_RDONLY, (void *)"/hakios/xpc") != 0) {
+                    printf("stage0-rmx3511: bindfs /hakios/xpc -> /System/Library/xpc failed: %s\n", strerror(errno));
+                } else {
+                    printf("stage0-rmx3511: bound /hakios/xpc onto /System/Library/xpc\n");
+                }
+            }
+        }
         execve(init_argv[0], init_argv, envp);
         printf("stage0-rmx3511: cannot run %s: %s\n", init_argv[0], strerror(errno));
     }

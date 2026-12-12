@@ -987,7 +987,7 @@ ba->machineType = 0;
 ba->deviceTreeP = dt_pa - slide;
 ba->deviceTreeLength = dt_len;
 {
-static const char cmd[] = "debug=0x8 -v rd=md0 ipc_legacy=1 ";
+static const char cmd[] = "debug=0x8 -v rd=md0 ipc_legacy=1 launchd_unsecure_cache=1 ";
 mmio_copy((void *)(uintptr_t)ba->commandLine, cmd, sizeof(cmd));
 }
 printk(KERN_INFO, "[dt4] boot_args complete\n");
