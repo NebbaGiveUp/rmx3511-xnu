@@ -1,17 +1,17 @@
 /dts-v1/;
 
-// Realme C35 (RMX3511). Started by tools/boards.py new from rmx3511_runtime.dts.
-// Every value here is to be checked against the device before it is relied on (Documentation/porting.md).
 / {
-	name = "rmx3511";                       // what the loader puts in /chosen/darwin-board
-	description = "Realme C35 (RMX3511)";
-	soc = "ums9230";
+name = "rmx3511";
+description = "Realme C35 (RMX3511)";
+soc = "ums9230";
 
-	// Nothing yet: a feature is listed once its driver has been seen to work on this board
-	// (Documentation/porting.md goes through them in the order to try).
-	features = <>;
+features = <>;
 
-	backlight {
-		type = "soft";
-	};
+backlight {
+type = "soft";
+};
+
+loader {
+fb-base = <0x9e000000>;
+};
 };
