@@ -77,13 +77,17 @@ int depth;
 int overflow;
 };
 
-/* Kept in .bss because uniLoader stack is 4 KB */
+/* Kept in .bss: protects 4 KB stack and eliminates NEON stack-init copies */
+static struct dt_writer dt_w;
 static uint8_t nvram_image[NVRAM_BANK_SIZE];
 static uint8_t seed_buf[256];
 static uint8_t dt_field_buf[64];
 static uint32_t dt_spare[2];
+static volatile uint32_t dt_dsize[2];
+static volatile uint64_t dt_pram_reg[2];
+static volatile uint64_t dt_ranges[3];
+static volatile uint64_t dt_gic_reg[4];
 
-/* Strict byte-wise helpers safe when MMU is off (Device-nGnRnE memory) */
 static __attribute__((noinline)) void mmio_zero(void *dst, uint64_t n)
 {
 volatile uint8_t *p = (volatile uint8_t *)dst;
@@ -99,7 +103,6 @@ while (n--)
 *d++ = *s++;
 }
 
-/* Aligned 8-byte helpers for 16 KB aligned Mach-O segments and panic buffer */
 static __attribute__((noinline)) void aligned_zero(void *dst, uint64_t n)
 {
 volatile uint8_t *p = (volatile uint8_t *)dst;
@@ -195,7 +198,7 @@ mmio_zero(w->cur + 36, pad);
 if (len > 0)
 mmio_copy(w->cur + 36, data, len);
 w->cur += 36U + pad;
-w->counts[w->depth - 1][0]++;
+((volatile uint32_t *)w->counts[w->depth - 1])[0]++;
 }
 
 static void dt_prop_str(struct dt_writer *w, const char *name, const char *value)
@@ -223,7 +226,7 @@ dt_prop(w, name, dt_field_buf, size);
 static void dt_begin(struct dt_writer *w, const char *name)
 {
 if (w->depth > 0)
-w->counts[w->depth - 1][1]++;
+((volatile uint32_t *)w->counts[w->depth - 1])[1]++;
 if (!dt_room(w, 8)) {
 w->counts[w->depth++] = dt_spare;
 return;
@@ -406,13 +409,10 @@ aligned_copy(dst, kernel + sg->fileoff, sg->filesize);
 aligned_zero((void *)(uintptr_t)PANIC_LOG_BASE, PANIC_LOG_SIZE);
 
 printk(KERN_INFO, "[xnu] building Apple DeviceTree (rmx3511 / ums9230)...\n");
-struct dt_writer w = {
-.base = (uint8_t *)(uintptr_t)dt_pa,
-.cur  = (uint8_t *)(uintptr_t)dt_pa,
-.end  = (uint8_t *)(uintptr_t)(dt_pa + DT_MAX_SIZE),
-.depth = 0,
-.overflow = 0,
-};
+mmio_zero(&dt_w, sizeof(dt_w));
+dt_w.base = (uint8_t *)(uintptr_t)dt_pa;
+dt_w.cur  = (uint8_t *)(uintptr_t)dt_pa;
+dt_w.end  = (uint8_t *)(uintptr_t)(dt_pa + DT_MAX_SIZE);
 
 uint64_t cntfrq = READ_SYSREG(cntfrq_el0);
 uint64_t mpidr = READ_SYSREG(mpidr_el1) & 0xFFFFFFULL;
@@ -424,6 +424,7 @@ st ^= st << 25;
 st ^= st >> 27;
 seed_buf[i] = (uint8_t)((st * 0x2545F4914F6CDD1DULL) >> 56);
 }
+printk(KERN_INFO, "[dt1] seed ready\n");
 
 static const char root_compat[] = "rmx3511\0AppleARM";
 static const uint8_t zero16[16] = { 0 };
@@ -431,129 +432,132 @@ static const uint8_t fake_hash[48] = { 0x42 };
 static const uint8_t fake_mac[6] = { 0x02, 0x35, 0x11, 0x00, 0x00, 0x01 };
 static const uint8_t fake_bt[6] = { 0x02, 0x35, 0x11, 0x00, 0x00, 0x02 };
 
-dt_begin(&w, "device-tree");
-dt_prop(&w, "compatible", root_compat, sizeof(root_compat));
-dt_prop_str(&w, "model", "RMX3511");
-dt_prop_str(&w, "platform-name", "ums9230");
-dt_prop_padded(&w, "serial-number", "RMX3511XNU01", 32);
-dt_prop_padded(&w, "mlb-serial-number", "RMX3511MLB000001", 32);
-dt_prop_padded(&w, "model-number", "RMX3511", 32);
-dt_prop_padded(&w, "region-info", "LL/A", 32);
-dt_prop_padded(&w, "regulatory-model-number", "RMX3511", 32);
-dt_prop_u32(&w, "#address-cells", 2);
-dt_prop_u32(&w, "#size-cells", 2);
+dt_begin(&dt_w, "device-tree");
+dt_prop(&dt_w, "compatible", root_compat, sizeof(root_compat));
+dt_prop_str(&dt_w, "model", "RMX3511");
+dt_prop_str(&dt_w, "platform-name", "ums9230");
+dt_prop_padded(&dt_w, "serial-number", "RMX3511XNU01", 32);
+dt_prop_padded(&dt_w, "mlb-serial-number", "RMX3511MLB000001", 32);
+dt_prop_padded(&dt_w, "model-number", "RMX3511", 32);
+dt_prop_padded(&dt_w, "region-info", "LL/A", 32);
+dt_prop_padded(&dt_w, "regulatory-model-number", "RMX3511", 32);
+dt_prop_u32(&dt_w, "#address-cells", 2);
+dt_prop_u32(&dt_w, "#size-cells", 2);
 
-dt_begin(&w, "chosen");
-dt_prop(&w, "random-seed", seed_buf, sizeof(seed_buf));
-dt_prop_u64(&w, "dram-base", PHYS_BASE);
-dt_prop_u64(&w, "dram-size", WIN_SIZE);
-dt_prop_u32(&w, "debug-enabled", 1);
-dt_prop_u32(&w, "display-scale", 3);
-{
-uint32_t dsize[2] = { FB_WIDTH, FB_HEIGHT };
-dt_prop(&w, "display-size", dsize, sizeof(dsize));
-}
-dt_prop_u32(&w, "display-rotation", 0);
-dt_prop_str(&w, "psci-method", "smc");
-dt_prop_str(&w, "darwin-board", "rmx3511");
-dt_prop_u64(&w, "unique-chip-id", 0x0000351192300001ULL);
-dt_prop_u32(&w, "chip-id", 0x8015);
-dt_prop_u32(&w, "board-id", 0x06);
-dt_prop(&w, "mac-address-wifi0", fake_mac, sizeof(fake_mac));
-dt_prop(&w, "mac-address-bluetooth0", fake_bt, sizeof(fake_bt));
-dt_prop(&w, "boot-manifest-hash", fake_hash, sizeof(fake_hash));
-dt_prop(&w, "software-behavior", zero16, sizeof(zero16));
-dt_prop_str(&w, "firmware-version", "iBoot-8422.100.650");
-dt_prop_u32(&w, "certificate-production-status", 1);
-dt_prop_u32(&w, "certificate-security-mode", 1);
-dt_prop_u32(&w, "effective-production-status-ap", 1);
-dt_prop_u32(&w, "effective-security-mode-ap", 1);
-dt_prop_u32(&w, "secure-boot", 1);
-dt_prop_str(&w, "crypto-hash-method", "sha2-384");
-dt_prop_u32(&w, "security-domain", 1);
-dt_prop_u32(&w, "production-cert", 1);
-dt_prop_u32(&w, "development-cert", 0);
-dt_prop_u32(&w, "embedded-panic-log-size", PANIC_LOG_SIZE);
+dt_begin(&dt_w, "chosen");
+dt_prop(&dt_w, "random-seed", seed_buf, sizeof(seed_buf));
+dt_prop_u64(&dt_w, "dram-base", PHYS_BASE);
+dt_prop_u64(&dt_w, "dram-size", WIN_SIZE);
+dt_prop_u32(&dt_w, "debug-enabled", 1);
+dt_prop_u32(&dt_w, "display-scale", 3);
+dt_dsize[0] = FB_WIDTH;
+dt_dsize[1] = FB_HEIGHT;
+dt_prop(&dt_w, "display-size", (const void *)(uintptr_t)dt_dsize, sizeof(dt_dsize));
+dt_prop_u32(&dt_w, "display-rotation", 0);
+dt_prop_str(&dt_w, "psci-method", "smc");
+dt_prop_str(&dt_w, "darwin-board", "rmx3511");
+dt_prop_u64(&dt_w, "unique-chip-id", 0x0000351192300001ULL);
+dt_prop_u32(&dt_w, "chip-id", 0x8015);
+dt_prop_u32(&dt_w, "board-id", 0x06);
+dt_prop(&dt_w, "mac-address-wifi0", fake_mac, sizeof(fake_mac));
+dt_prop(&dt_w, "mac-address-bluetooth0", fake_bt, sizeof(fake_bt));
+dt_prop(&dt_w, "boot-manifest-hash", fake_hash, sizeof(fake_hash));
+dt_prop(&dt_w, "software-behavior", zero16, sizeof(zero16));
+dt_prop_str(&dt_w, "firmware-version", "iBoot-8422.100.650");
+dt_prop_u32(&dt_w, "certificate-production-status", 1);
+dt_prop_u32(&dt_w, "certificate-security-mode", 1);
+dt_prop_u32(&dt_w, "effective-production-status-ap", 1);
+dt_prop_u32(&dt_w, "effective-security-mode-ap", 1);
+dt_prop_u32(&dt_w, "secure-boot", 1);
+dt_prop_str(&dt_w, "crypto-hash-method", "sha2-384");
+dt_prop_u32(&dt_w, "security-domain", 1);
+dt_prop_u32(&dt_w, "production-cert", 1);
+dt_prop_u32(&dt_w, "development-cert", 0);
+dt_prop_u32(&dt_w, "embedded-panic-log-size", PANIC_LOG_SIZE);
 build_nvram_image(nvram_image);
-dt_prop_u32(&w, "nvram-bank-size", NVRAM_BANK_SIZE);
-dt_prop_u32(&w, "nvram-bank-count", 1);
-dt_prop_u32(&w, "nvram-current-bank", 0);
-dt_prop(&w, "nvram-proxy-data", nvram_image, sizeof(nvram_image));
-dt_begin(&w, "manifest-properties");
-dt_end(&w);
-dt_begin(&w, "memory-map");
-dt_end(&w);
-dt_end(&w);
+dt_prop_u32(&dt_w, "nvram-bank-size", NVRAM_BANK_SIZE);
+dt_prop_u32(&dt_w, "nvram-bank-count", 1);
+dt_prop_u32(&dt_w, "nvram-current-bank", 0);
+dt_prop(&dt_w, "nvram-proxy-data", nvram_image, sizeof(nvram_image));
+dt_begin(&dt_w, "manifest-properties");
+dt_end(&dt_w);
+dt_begin(&dt_w, "memory-map");
+dt_end(&dt_w);
+dt_end(&dt_w);
+printk(KERN_INFO, "[dt2] chosen+nvram done\n");
 
-dt_begin(&w, "defaults");
-dt_prop_u32(&w, "kern.vm_compressor", 2);
-dt_end(&w);
+dt_begin(&dt_w, "defaults");
+dt_prop_u32(&dt_w, "kern.vm_compressor", 2);
+dt_end(&dt_w);
 
-dt_begin(&w, "product");
-dt_prop_str(&w, "product-name", "RMX3511");
-dt_prop_str(&w, "artwork-display-gamut", "sRGB");
-dt_begin(&w, "haptics");
-dt_end(&w);
-dt_end(&w);
+dt_begin(&dt_w, "product");
+dt_prop_str(&dt_w, "product-name", "RMX3511");
+dt_prop_str(&dt_w, "artwork-display-gamut", "sRGB");
+dt_begin(&dt_w, "haptics");
+dt_end(&dt_w);
+dt_end(&dt_w);
 
-dt_begin(&w, "buttons");
-dt_prop_u32(&w, "home-button-type", 2);
-dt_prop_u32(&w, "opposed-power-vol-buttons", 1);
-dt_end(&w);
+dt_begin(&dt_w, "buttons");
+dt_prop_u32(&dt_w, "home-button-type", 2);
+dt_prop_u32(&dt_w, "opposed-power-vol-buttons", 1);
+dt_end(&dt_w);
 
-dt_begin(&w, "options");
-dt_end(&w);
+dt_begin(&dt_w, "options");
+dt_end(&dt_w);
 
-{
-uint64_t pram_reg[2] = { PANIC_LOG_BASE, PANIC_LOG_SIZE };
-dt_begin(&w, "pram");
-dt_prop(&w, "reg", pram_reg, sizeof(pram_reg));
-dt_end(&w);
-}
+dt_pram_reg[0] = PANIC_LOG_BASE;
+dt_pram_reg[1] = PANIC_LOG_SIZE;
+dt_begin(&dt_w, "pram");
+dt_prop(&dt_w, "reg", (const void *)(uintptr_t)dt_pram_reg, sizeof(dt_pram_reg));
+dt_end(&dt_w);
 
-dt_begin(&w, "cpus");
-dt_begin(&w, "cpu0");
-dt_prop_str(&w, "device_type", "cpu");
-dt_prop_str(&w, "state", "running");
-dt_prop_u32(&w, "reg", (uint32_t)mpidr);
-dt_prop_u32(&w, "cpu-id", 0);
-dt_prop_u64(&w, "timebase-frequency", cntfrq);
-dt_prop_u64(&w, "fixed-frequency", cntfrq);
-dt_prop_u64(&w, "clock-frequency", 1800000000ULL);
-dt_prop_u64(&w, "bus-frequency", 100000000ULL);
-dt_prop_u64(&w, "memory-frequency", 100000000ULL);
-dt_prop_u64(&w, "peripheral-frequency", 24000000ULL);
-dt_prop_u32(&w, "small-core", 1);
-dt_prop_u32(&w, "cluster-type", 0x45);
-dt_end(&w);
-dt_end(&w);
+dt_begin(&dt_w, "cpus");
+dt_begin(&dt_w, "cpu0");
+dt_prop_str(&dt_w, "device_type", "cpu");
+dt_prop_str(&dt_w, "state", "running");
+dt_prop_u32(&dt_w, "reg", (uint32_t)mpidr);
+dt_prop_u32(&dt_w, "cpu-id", 0);
+dt_prop_u64(&dt_w, "timebase-frequency", cntfrq);
+dt_prop_u64(&dt_w, "fixed-frequency", cntfrq);
+dt_prop_u64(&dt_w, "clock-frequency", 1800000000ULL);
+dt_prop_u64(&dt_w, "bus-frequency", 100000000ULL);
+dt_prop_u64(&dt_w, "memory-frequency", 100000000ULL);
+dt_prop_u64(&dt_w, "peripheral-frequency", 24000000ULL);
+dt_prop_u32(&dt_w, "small-core", 1);
+dt_prop_u32(&dt_w, "cluster-type", 0x45);
+dt_end(&dt_w);
+dt_end(&dt_w);
 
-{
-uint64_t ranges[3] = { 0, IO_BASE, IO_SIZE };
-uint64_t gic_reg[4] = { GIC_DIST - IO_BASE, 0x10000ULL, GIC_REDIST - IO_BASE, 0x100000ULL };
-dt_begin(&w, "arm-io");
-dt_prop_str(&w, "device_type", "rmx3511");
-dt_prop(&w, "ranges", ranges, sizeof(ranges));
-dt_prop_u32(&w, "#address-cells", 2);
-dt_prop_u32(&w, "#size-cells", 2);
-dt_begin(&w, "gic");
-dt_prop_str(&w, "device_type", "interrupt-controller");
-dt_prop_str(&w, "compatible", "arm,gic-v3");
-dt_prop(&w, "reg", gic_reg, sizeof(gic_reg));
-dt_end(&w);
-dt_end(&w);
-}
+dt_ranges[0] = 0;
+dt_ranges[1] = IO_BASE;
+dt_ranges[2] = IO_SIZE;
+dt_gic_reg[0] = GIC_DIST - IO_BASE;
+dt_gic_reg[1] = 0x10000ULL;
+dt_gic_reg[2] = GIC_REDIST - IO_BASE;
+dt_gic_reg[3] = 0x100000ULL;
+dt_begin(&dt_w, "arm-io");
+dt_prop_str(&dt_w, "device_type", "rmx3511");
+dt_prop(&dt_w, "ranges", (const void *)(uintptr_t)dt_ranges, sizeof(dt_ranges));
+dt_prop_u32(&dt_w, "#address-cells", 2);
+dt_prop_u32(&dt_w, "#size-cells", 2);
+dt_begin(&dt_w, "gic");
+dt_prop_str(&dt_w, "device_type", "interrupt-controller");
+dt_prop_str(&dt_w, "compatible", "arm,gic-v3");
+dt_prop(&dt_w, "reg", (const void *)(uintptr_t)dt_gic_reg, sizeof(dt_gic_reg));
+dt_end(&dt_w);
+dt_end(&dt_w);
 
-dt_end(&w);
+dt_end(&dt_w);
+printk(KERN_INFO, "[dt3] ADT complete\n");
 
-if (w.overflow) {
+if (dt_w.overflow) {
 printk(KERN_ERR, "[xnu] ADT overflow! halting.\n");
 for (;;) __asm__ volatile("wfe");
 }
-uint32_t dt_len = (uint32_t)(w.cur - w.base);
+uint32_t dt_len = (uint32_t)(dt_w.cur - dt_w.base);
 
-struct boot_args *ba = (struct boot_args *)(uintptr_t)ba_pa;
-aligned_zero(ba, PAGE_SIZE_MAX);
+volatile struct boot_args *ba = (volatile struct boot_args *)(uintptr_t)ba_pa;
+aligned_zero((void *)(uintptr_t)ba, PAGE_SIZE_MAX);
 ba->revision = 2;
 ba->version = 2;
 ba->virtBase = KERNEL_VIRT_BASE;
@@ -572,8 +576,9 @@ ba->deviceTreeP = dt_pa - slide;
 ba->deviceTreeLength = dt_len;
 {
 static const char cmd[] = "debug=0x8 -v cpus=1 ";
-mmio_copy(ba->commandLine, cmd, sizeof(cmd));
+mmio_copy((void *)(uintptr_t)ba->commandLine, cmd, sizeof(cmd));
 }
+printk(KERN_INFO, "[dt4] boot_args complete\n");
 
 print_hex("dt_pa        ", dt_pa);
 print_hex("dt_len       ", dt_len);
