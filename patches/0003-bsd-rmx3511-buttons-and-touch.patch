@@ -73,10 +73,10 @@ index 3e45a22..c90221b 100644
  	hakios_display_quiesce();       /* the panel back on the firmware's framebuffer, the frame on it copied there (flipping) */
 diff --git a/bsd/dev/board/rmx3511_input.c b/bsd/dev/board/rmx3511_input.c
 new file mode 100644
-index 0000000..c849e44
+index 0000000..286ff7b
 --- /dev/null
 +++ b/bsd/dev/board/rmx3511_input.c
-@@ -0,0 +1,1039 @@
+@@ -0,0 +1,1060 @@
 +/*
 + * Realme C35 (RMX3511 / Unisoc T616 ums9230) hardware input driver:
 + *   1. Physical buttons (Power, Volume Up via PMIC sc2730 EIC on ADI;
@@ -965,11 +965,14 @@ index 0000000..c849e44
 +} nvt_fingers[NVT_MAX_FINGERS];
 +static uint32_t nvt_logged_events;
 +
++static uint32_t nvt_csum_errs;
++
 +static void
 +touch_poll_step(void)
 +{
-+	uint8_t pkt[NVT_POINT_BYTES + 1];
++	uint8_t pkt[NVT_POINT_BYTES + 2U];
 +	uint32_t active_mask = 0;
++	uint8_t sum = 0;
 +
 +	/*
 +	 * Poll NVT_EVENT_BUF_ADDR directly at 125 Hz (~65 us SPI transfer):
@@ -980,6 +983,23 @@ index 0000000..c849e44
 +	memset(pkt, 0, sizeof(pkt));
 +	pkt[0] = (uint8_t)(NVT_EVENT_BUF_ADDR & 0x7fU);
 +	if (nvt_set_page(NVT_EVENT_BUF_ADDR) != 0 || nvt_spi_read(pkt, sizeof(pkt)) != 0) {
++		return;
++	}
++
++	/* Filter ESD / invalid frames and verify NT36672C checksum at pkt[65] */
++	if ((uint8_t)(pkt[1] + 3U) <= 1U || (pkt[5] == 0x77U && pkt[6] == 0x77U)) {
++		return;
++	}
++	for (uint32_t i = 1U; i <= NVT_POINT_BYTES; i++) {
++		sum = (uint8_t)(sum + pkt[i]);
++	}
++	if ((uint8_t)(-sum) != pkt[NVT_POINT_BYTES + 1U]) {
++		if (nvt_csum_errs < 8U) {
++			nvt_csum_errs++;
++			say("rmx3511-touch: bad csum exp=%02x got=%02x pkt=%02x %02x %02x %02x %02x %02x\n",
++			    (uint8_t)(-sum), pkt[NVT_POINT_BYTES + 1U],
++			    pkt[1], pkt[2], pkt[3], pkt[4], pkt[5], pkt[6]);
++		}
 +		return;
 +	}
 +
@@ -1007,9 +1027,10 @@ index 0000000..c849e44
 +			nvt_fingers[slot].down = true;
 +			nvt_fingers[slot].sx = sx;
 +			nvt_fingers[slot].sy = sy;
-+			if (nvt_logged_events < 10U) {
++			if (nvt_logged_events < 30U) {
 +				nvt_logged_events++;
-+				say("rmx3511-touch: down id=%u x=%u y=%u\n", id, raw_x, raw_y);
++				say("rmx3511-touch: down id=%u st=%u x=%u y=%u (%02x %02x %02x %02x)\n",
++				    id, status, raw_x, raw_y, pkt[pos], pkt[pos + 1], pkt[pos + 2], pkt[pos + 3]);
 +			}
 +			hakios_touch_post(HAKIOS_TOUCH_DOWN, slot, sx, sy);
 +		} else if (nvt_fingers[slot].sx != sx || nvt_fingers[slot].sy != sy) {
@@ -1022,7 +1043,7 @@ index 0000000..c849e44
 +	for (uint32_t slot = 0; slot < NVT_MAX_FINGERS; slot++) {
 +		if (nvt_fingers[slot].down && !(active_mask & (1U << slot))) {
 +			nvt_fingers[slot].down = false;
-+			if (nvt_logged_events < 10U) {
++			if (nvt_logged_events < 30U) {
 +				nvt_logged_events++;
 +				say("rmx3511-touch: up id=%u\n", slot + 1U);
 +			}
