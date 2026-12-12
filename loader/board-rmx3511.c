@@ -67,6 +67,10 @@ extern const uint8_t ramdisk_size[];
 #define WDG_CNT_EN_BIT     (1U << 1)
 #define WDG_RST_EN_BIT     (1U << 3)
 
+#define PSCI_AFFINITY_INFO 0xC4000004U
+#define PSCI_AFFINITY_OFF  1LL
+#define PSCI_NOT_SUPPORTED (-1LL)
+
 #define MH_MAGIC_64        0xFEEDFACFU
 #define LC_UNIXTHREAD      0x5U
 #define LC_SEGMENT_64      0x19U
@@ -197,6 +201,20 @@ static void print_hex(const char *label, uint64_t val)
 char buf[19];
 hex64(val, buf);
 printk(KERN_INFO, "[xnu] %s = %s\n", label, buf);
+}
+
+static int64_t psci_affinity_info(uint64_t target_mpidr)
+{
+	register uint64_t x0 __asm__("x0") = PSCI_AFFINITY_INFO;
+	register uint64_t x1 __asm__("x1") = target_mpidr;
+	register uint64_t x2 __asm__("x2") = 0;
+	register uint64_t x3 __asm__("x3") = 0;
+
+	__asm__ volatile("smc #0"
+		: "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3)
+		:: "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
+		   "x12", "x13", "x14", "x15", "x16", "x17", "memory");
+	return (int64_t)x0;
 }
 
 static inline uint32_t mmio_read32(uint64_t addr)
@@ -411,6 +429,40 @@ dt_prop_str(w, "name", name);
 static void dt_end(struct dt_writer *w)
 {
 w->depth--;
+}
+
+static void dt_add_cpu_node(uint32_t cpu_id, uint32_t core_idx, uint64_t reg_mpidr,
+    uint64_t cntfrq, int is_boot)
+{
+	char name[5];
+	name[0] = 'c';
+	name[1] = 'p';
+	name[2] = 'u';
+	name[3] = (char)('0' + cpu_id);
+	name[4] = '\0';
+
+	dt_begin(&dt_w, name);
+	dt_prop_str(&dt_w, "device_type", "cpu");
+	dt_prop_str(&dt_w, "state", is_boot ? "running" : "waiting");
+	dt_prop_u32(&dt_w, "reg", (uint32_t)reg_mpidr);
+	dt_prop_u32(&dt_w, "cpu-id", cpu_id);
+	dt_prop_u64(&dt_w, "timebase-frequency", cntfrq);
+	dt_prop_u64(&dt_w, "fixed-frequency", cntfrq);
+	dt_prop_u64(&dt_w, "clock-frequency", core_idx >= 6U ? 2000000000ULL : 1800000000ULL);
+	dt_prop_u64(&dt_w, "bus-frequency", 100000000ULL);
+	dt_prop_u64(&dt_w, "memory-frequency", 100000000ULL);
+	dt_prop_u64(&dt_w, "peripheral-frequency", 24000000ULL);
+	if (core_idx < 6U) {
+		dt_prop_u32(&dt_w, "small-core", 1);
+		dt_prop_u32(&dt_w, "cluster-type", 0x45U);
+		dt_prop_u32(&dt_w, "die-cluster-id", 0U);
+		dt_prop_u32(&dt_w, "cluster-core-id", core_idx);
+	} else {
+		dt_prop_u32(&dt_w, "cluster-type", 0x50U);
+		dt_prop_u32(&dt_w, "die-cluster-id", 1U);
+		dt_prop_u32(&dt_w, "cluster-core-id", core_idx - 6U);
+	}
+	dt_end(&dt_w);
 }
 
 static void nvram_chrp_header(uint8_t *h, uint8_t sig, uint32_t bytes, const char *name)
@@ -750,20 +802,24 @@ dt_prop(&dt_w, "reg", (const void *)(uintptr_t)dt_pram_reg, sizeof(dt_pram_reg))
 dt_end(&dt_w);
 
 dt_begin(&dt_w, "cpus");
-dt_begin(&dt_w, "cpu0");
-dt_prop_str(&dt_w, "device_type", "cpu");
-dt_prop_str(&dt_w, "state", "running");
-dt_prop_u32(&dt_w, "reg", (uint32_t)mpidr);
-dt_prop_u32(&dt_w, "cpu-id", 0);
-dt_prop_u64(&dt_w, "timebase-frequency", cntfrq);
-dt_prop_u64(&dt_w, "fixed-frequency", cntfrq);
-dt_prop_u64(&dt_w, "clock-frequency", 1800000000ULL);
-dt_prop_u64(&dt_w, "bus-frequency", 100000000ULL);
-dt_prop_u64(&dt_w, "memory-frequency", 100000000ULL);
-dt_prop_u64(&dt_w, "peripheral-frequency", 24000000ULL);
-dt_prop_u32(&dt_w, "small-core", 1);
-dt_prop_u32(&dt_w, "cluster-type", 0x45);
-dt_end(&dt_w);
+{
+	uint32_t cpu_id = 0;
+	uint32_t boot_core = (uint32_t)((mpidr >> 8) & 0xFFULL);
+	dt_add_cpu_node(cpu_id++, boot_core, mpidr, cntfrq, 1);
+
+	for (uint32_t core = 0; core < 8U; core++) {
+		uint64_t cand = ((uint64_t)core << 8);
+		if (cand == mpidr)
+			continue;
+		int64_t psci_st = psci_affinity_info(cand);
+		if (psci_st == PSCI_AFFINITY_OFF || psci_st == PSCI_NOT_SUPPORTED) {
+			dt_add_cpu_node(cpu_id++, core, cand, cntfrq, 0);
+		} else {
+			print_hex("smp_skip_st  ", ((uint64_t)core << 32) | (uint32_t)psci_st);
+		}
+	}
+	print_hex("smp_cpus     ", cpu_id);
+}
 dt_end(&dt_w);
 
 dt_ranges[0] = 0;
@@ -814,7 +870,7 @@ ba->machineType = 0;
 ba->deviceTreeP = dt_pa - slide;
 ba->deviceTreeLength = dt_len;
 {
-static const char cmd[] = "debug=0x8 -v cpus=1 rd=md0 ";
+static const char cmd[] = "debug=0x8 -v rd=md0 ";
 mmio_copy((void *)(uintptr_t)ba->commandLine, cmd, sizeof(cmd));
 }
 printk(KERN_INFO, "[dt4] boot_args complete\n");
