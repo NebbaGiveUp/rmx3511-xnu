@@ -79,36 +79,55 @@ int overflow;
 
 /* Kept in .bss because uniLoader stack is 4 KB */
 static uint8_t nvram_image[NVRAM_BANK_SIZE];
+static uint8_t seed_buf[256];
+static uint8_t dt_field_buf[64];
 static uint32_t dt_spare[2];
 
-static void xnu_memset(void *dst, uint8_t val, uint64_t n)
+/* Strict byte-wise helpers safe when MMU is off (Device-nGnRnE memory) */
+static __attribute__((noinline)) void mmio_zero(void *dst, uint64_t n)
 {
-uint8_t *p = (uint8_t *)dst;
-if (val == 0 && (((uintptr_t)p & 7U) == 0)) {
-uint64_t *q = (uint64_t *)p;
+volatile uint8_t *p = (volatile uint8_t *)dst;
+while (n--)
+*p++ = 0;
+}
+
+static __attribute__((noinline)) void mmio_copy(void *dst, const void *src, uint64_t n)
+{
+volatile uint8_t *d = (volatile uint8_t *)dst;
+const volatile uint8_t *s = (const volatile uint8_t *)src;
+while (n--)
+*d++ = *s++;
+}
+
+/* Aligned 8-byte helpers for 16 KB aligned Mach-O segments and panic buffer */
+static __attribute__((noinline)) void aligned_zero(void *dst, uint64_t n)
+{
+volatile uint8_t *p = (volatile uint8_t *)dst;
+if (((uintptr_t)p & 7U) == 0) {
+volatile uint64_t *q = (volatile uint64_t *)p;
 while (n >= 8) {
 *q++ = 0;
 n -= 8;
 }
-p = (uint8_t *)q;
+p = (volatile uint8_t *)q;
 }
 while (n--)
-*p++ = val;
+*p++ = 0;
 }
 
-static void xnu_memcpy(void *dst, const void *src, uint64_t n)
+static __attribute__((noinline)) void aligned_copy(void *dst, const void *src, uint64_t n)
 {
-uint8_t *d = (uint8_t *)dst;
-const uint8_t *s = (const uint8_t *)src;
+volatile uint8_t *d = (volatile uint8_t *)dst;
+const volatile uint8_t *s = (const volatile uint8_t *)src;
 if ((((uintptr_t)d | (uintptr_t)s) & 7U) == 0) {
-uint64_t *dq = (uint64_t *)d;
-const uint64_t *sq = (const uint64_t *)s;
+volatile uint64_t *dq = (volatile uint64_t *)d;
+const volatile uint64_t *sq = (const volatile uint64_t *)s;
 while (n >= 8) {
 *dq++ = *sq++;
 n -= 8;
 }
-d = (uint8_t *)dq;
-s = (const uint8_t *)sq;
+d = (volatile uint8_t *)dq;
+s = (const volatile uint8_t *)sq;
 }
 while (n--)
 *d++ = *s++;
@@ -126,7 +145,7 @@ static void hex64(uint64_t val, char out[19])
 {
 static const char hex[] = "0123456789abcdef";
 out[0] = hex[0];
-out[1] = 0x78; /* x */
+out[1] = 0x78;
 for (int i = 0; i < 16; i++)
 out[2 + i] = hex[(val >> (60 - i * 4)) & 0xf];
 out[18] = 0;
@@ -137,6 +156,24 @@ static void print_hex(const char *label, uint64_t val)
 char buf[19];
 hex64(val, buf);
 printk(KERN_INFO, "[xnu] %s = %s\n", label, buf);
+}
+
+static void fill_banner(uint32_t argb)
+{
+volatile uint32_t *fb = (volatile uint32_t *)(uintptr_t)FB_BASE;
+for (uint32_t i = 0; i < FB_WIDTH * 120; i++)
+fb[i] = argb;
+__asm__ volatile("dsb sy" ::: "memory");
+}
+
+static void delay_sec(uint64_t sec)
+{
+uint64_t freq = READ_SYSREG(cntfrq_el0);
+if (freq == 0)
+freq = 26000000ULL;
+uint64_t end = READ_SYSREG(cntvct_el0) + freq * sec;
+while (READ_SYSREG(cntvct_el0) < end)
+__asm__ volatile("yield");
 }
 
 static int dt_room(struct dt_writer *w, uint64_t n)
@@ -151,12 +188,12 @@ static void dt_prop(struct dt_writer *w, const char *name, const void *data, uin
 uint32_t pad = (len + 3U) & ~3U;
 if (!dt_room(w, 36ULL + pad))
 return;
-xnu_memset(w->cur, 0, 32);
-xnu_memcpy(w->cur, name, xnu_strlen(name));
-*(uint32_t *)(w->cur + 32) = len;
-xnu_memset(w->cur + 36, 0, pad);
+mmio_zero(w->cur, 32);
+mmio_copy(w->cur, name, xnu_strlen(name));
+mmio_copy(w->cur + 32, &len, 4);
+mmio_zero(w->cur + 36, pad);
 if (len > 0)
-xnu_memcpy(w->cur + 36, data, len);
+mmio_copy(w->cur + 36, data, len);
 w->cur += 36U + pad;
 w->counts[w->depth - 1][0]++;
 }
@@ -178,10 +215,9 @@ dt_prop(w, name, &value, sizeof(value));
 
 static void dt_prop_padded(struct dt_writer *w, const char *name, const char *value, uint32_t size)
 {
-uint8_t field[64];
-xnu_memset(field, 0, sizeof(field));
-xnu_memcpy(field, value, xnu_strlen(value));
-dt_prop(w, name, field, size);
+mmio_zero(dt_field_buf, sizeof(dt_field_buf));
+mmio_copy(dt_field_buf, value, xnu_strlen(value));
+dt_prop(w, name, dt_field_buf, size);
 }
 
 static void dt_begin(struct dt_writer *w, const char *name)
@@ -193,7 +229,7 @@ w->counts[w->depth++] = dt_spare;
 return;
 }
 w->counts[w->depth++] = (uint32_t *)w->cur;
-xnu_memset(w->cur, 0, 8);
+mmio_zero(w->cur, 8);
 w->cur += 8;
 dt_prop_str(w, "name", name);
 }
@@ -207,11 +243,11 @@ static void nvram_chrp_header(uint8_t *h, uint8_t sig, uint32_t bytes, const cha
 {
 uint16_t blocks = (uint16_t)(bytes / 16U);
 uint16_t sum;
-xnu_memset(h, 0, 16);
+mmio_zero(h, 16);
 h[0] = sig;
 h[2] = (uint8_t)blocks;
 h[3] = (uint8_t)(blocks >> 8);
-xnu_memcpy(h + 4, name, xnu_strlen(name));
+mmio_copy(h + 4, name, xnu_strlen(name));
 sum = h[0];
 for (int i = 2; i < 16; i++)
 sum += h[i];
@@ -223,16 +259,16 @@ h[1] = (uint8_t)sum;
 static void build_nvram_image(uint8_t *image)
 {
 uint32_t lo = 1, hi = 0, generation = 1;
-xnu_memset(image, 0, NVRAM_BANK_SIZE);
+mmio_zero(image, NVRAM_BANK_SIZE);
 nvram_chrp_header(image, 0x5a, 0x20, "nvram");
 nvram_chrp_header(image + 0x20, 0x70, NVRAM_BANK_SIZE - 0x20, "common");
-xnu_memcpy(image + 20, &generation, 4);
+mmio_copy(image + 20, &generation, 4);
 for (uint32_t i = 20; i < NVRAM_BANK_SIZE; i++) {
 lo = (lo + image[i]) % 65521U;
 hi = (hi + lo) % 65521U;
 }
 uint32_t adler = (hi << 16) | lo;
-xnu_memcpy(image + 16, &adler, 4);
+mmio_copy(image + 16, &adler, 4);
 }
 
 static void flush_dcache_range(uint64_t start, uint64_t end)
@@ -251,7 +287,6 @@ __asm__ volatile(
 "lsr x2, x2, #2\n"
 "cmp x2, #2\n"
 "b.ne 2f\n"
-/* Configure EL2 for AArch64 EL1 execution */
 "mov x3, #(1 << 31)\n"
 "msr hcr_el2, x3\n"
 "mov x3, #3\n"
@@ -264,7 +299,6 @@ __asm__ volatile(
 "msr vmpidr_el2, x3\n"
 "mrs x3, midr_el1\n"
 "msr vpidr_el2, x3\n"
-/* Unlock GICv3 system registers for EL1 if present */
 "mrs x3, id_aa64pfr0_el1\n"
 "ubfx x3, x3, #24, #4\n"
 "cbz x3, 1f\n"
@@ -274,7 +308,6 @@ __asm__ volatile(
 "isb\n"
 "msr s3_4_c12_c11_0, xzr\n"
 "1:\n"
-/* Clean EL1 state: MMU off, caches off, FP/SIMD enabled */
 "ldr x3, =0x30d00800\n"
 "msr sctlr_el1, x3\n"
 "mov x3, #(3 << 20)\n"
@@ -308,11 +341,7 @@ __builtin_unreachable();
 
 static int rmx3511_late_init(void)
 {
-volatile uint32_t *fb = (volatile uint32_t *)(uintptr_t)FB_BASE;
-for (uint32_t i = 0; i < FB_WIDTH * 40; i++)
-fb[i] = 0xff0088ffU;
-__asm__ volatile("dsb sy" ::: "memory");
-
+fill_banner(0xff00ffffU);
 printk(KERN_INFO, "\n\n=== RMX3511 XNU STAGE 3 LOADER ===\n");
 
 uint64_t ksize = (uint64_t)(dtb - kernel);
@@ -339,7 +368,7 @@ if (sg->vmaddr + sg->vmsize > vm_hi)
 vm_hi = sg->vmaddr + sg->vmsize;
 } else if (lc->cmd == LC_UNIXTHREAD) {
 const uint64_t *regs = (const uint64_t *)((const uint8_t *)lc + 16);
-entry_va = regs[32]; /* ARM_THREAD_STATE64.pc */
+entry_va = regs[32];
 }
 }
 
@@ -369,15 +398,13 @@ const struct segment_command_64 *sg = (const struct segment_command_64 *)lc;
 if (sg->vmsize == 0)
 continue;
 uint8_t *dst = (uint8_t *)(uintptr_t)(sg->vmaddr + slide);
-xnu_memset(dst, 0, sg->vmsize);
+aligned_zero(dst, sg->vmsize);
 if (sg->filesize > 0)
-xnu_memcpy(dst, kernel + sg->fileoff, sg->filesize);
+aligned_copy(dst, kernel + sg->fileoff, sg->filesize);
 }
 
-/* Zero panic log window */
-xnu_memset((void *)(uintptr_t)PANIC_LOG_BASE, 0, PANIC_LOG_SIZE);
+aligned_zero((void *)(uintptr_t)PANIC_LOG_BASE, PANIC_LOG_SIZE);
 
-/* Build Apple DeviceTree */
 printk(KERN_INFO, "[xnu] building Apple DeviceTree (rmx3511 / ums9230)...\n");
 struct dt_writer w = {
 .base = (uint8_t *)(uintptr_t)dt_pa,
@@ -390,13 +417,12 @@ struct dt_writer w = {
 uint64_t cntfrq = READ_SYSREG(cntfrq_el0);
 uint64_t mpidr = READ_SYSREG(mpidr_el1) & 0xFFFFFFULL;
 
-uint8_t seed[256];
 uint64_t st = READ_SYSREG(cntvct_el0) ^ 0x9e3779b97f4a7c15ULL;
-for (unsigned i = 0; i < sizeof(seed); i++) {
+for (unsigned i = 0; i < sizeof(seed_buf); i++) {
 st ^= st >> 12;
 st ^= st << 25;
 st ^= st >> 27;
-seed[i] = (uint8_t)((st * 0x2545F4914F6CDD1DULL) >> 56);
+seed_buf[i] = (uint8_t)((st * 0x2545F4914F6CDD1DULL) >> 56);
 }
 
 static const char root_compat[] = "rmx3511\0AppleARM";
@@ -418,7 +444,7 @@ dt_prop_u32(&w, "#address-cells", 2);
 dt_prop_u32(&w, "#size-cells", 2);
 
 dt_begin(&w, "chosen");
-dt_prop(&w, "random-seed", seed, sizeof(seed));
+dt_prop(&w, "random-seed", seed_buf, sizeof(seed_buf));
 dt_prop_u64(&w, "dram-base", PHYS_BASE);
 dt_prop_u64(&w, "dram-size", WIN_SIZE);
 dt_prop_u32(&w, "debug-enabled", 1);
@@ -498,7 +524,7 @@ dt_prop_u64(&w, "bus-frequency", 100000000ULL);
 dt_prop_u64(&w, "memory-frequency", 100000000ULL);
 dt_prop_u64(&w, "peripheral-frequency", 24000000ULL);
 dt_prop_u32(&w, "small-core", 1);
-dt_prop_u32(&w, "cluster-type", 0x45); /* E */
+dt_prop_u32(&w, "cluster-type", 0x45);
 dt_end(&w);
 dt_end(&w);
 
@@ -526,9 +552,8 @@ for (;;) __asm__ volatile("wfe");
 }
 uint32_t dt_len = (uint32_t)(w.cur - w.base);
 
-/* Populate boot_args */
 struct boot_args *ba = (struct boot_args *)(uintptr_t)ba_pa;
-xnu_memset(ba, 0, PAGE_SIZE_MAX);
+aligned_zero(ba, PAGE_SIZE_MAX);
 ba->revision = 2;
 ba->version = 2;
 ba->virtBase = KERNEL_VIRT_BASE;
@@ -537,7 +562,7 @@ ba->memSize = WIN_SIZE - PANIC_LOG_RESERVE;
 ba->memSizeActual = WIN_SIZE - PANIC_LOG_RESERVE;
 ba->topOfKernelData = top;
 ba->video.v_baseAddr = FB_BASE;
-ba->video.v_display = 0; /* 0 = verbose text console on framebuffer */
+ba->video.v_display = 0;
 ba->video.v_rowBytes = FB_STRIDE;
 ba->video.v_width = FB_WIDTH;
 ba->video.v_height = FB_HEIGHT;
@@ -547,7 +572,7 @@ ba->deviceTreeP = dt_pa - slide;
 ba->deviceTreeLength = dt_len;
 {
 static const char cmd[] = "debug=0x8 -v cpus=1 ";
-xnu_memcpy(ba->commandLine, cmd, sizeof(cmd));
+mmio_copy(ba->commandLine, cmd, sizeof(cmd));
 }
 
 print_hex("dt_pa        ", dt_pa);
@@ -559,6 +584,8 @@ printk(KERN_INFO, "[xnu] flushing caches and dropping EL2 -> EL1...\n");
 
 flush_dcache_range(kern_lo, top);
 flush_dcache_range(PANIC_LOG_BASE, PANIC_LOG_BASE + PANIC_LOG_SIZE);
+fill_banner(0xff00ff00U);
+delay_sec(2);
 drop_el2_and_jump(entry_pa, ba_pa);
 }
 
