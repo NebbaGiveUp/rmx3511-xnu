@@ -8,12 +8,14 @@
 
 extern const uint8_t kernel[];
 extern const uint8_t dtb[];
+extern const uint8_t ramdisk[];
+extern const uint8_t ramdisk_size[];
 
 #define READ_SYSREG(reg) ({ uint64_t _v; __asm__ volatile("mrs %0, " #reg : "=r" (_v)); _v; })
 
 #define KERNEL_VIRT_BASE   0xFFFFFFF004000000ULL
 #define PHYS_BASE          0x100000000ULL
-#define WIN_SIZE           0x7E000000ULL
+#define WIN_SIZE           0x7A000000ULL
 #define PAGE_SIZE_MAX      0x4000ULL
 #define DT_MAX_SIZE        0x10000ULL
 #define PANIC_LOG_RESERVE  0x100000ULL
@@ -87,6 +89,8 @@ static volatile uint32_t dt_dsize[2];
 static volatile uint64_t dt_pram_reg[2];
 static volatile uint64_t dt_ranges[3];
 static volatile uint64_t dt_gic_reg[4];
+static volatile uint64_t dt_ramdisk[2];
+static uint32_t crc32_tab[256];
 
 static __attribute__((noinline)) void mmio_zero(void *dst, uint64_t n)
 {
@@ -161,12 +165,17 @@ hex64(val, buf);
 printk(KERN_INFO, "[xnu] %s = %s\n", label, buf);
 }
 
-static void fill_banner(uint32_t argb)
+static void fill_bar(uint32_t argb, uint32_t rows)
 {
 volatile uint32_t *fb = (volatile uint32_t *)(uintptr_t)FB_BASE;
-for (uint32_t i = 0; i < FB_WIDTH * 120; i++)
+for (uint32_t i = 0; i < FB_WIDTH * rows; i++)
 fb[i] = argb;
 __asm__ volatile("dsb sy" ::: "memory");
+}
+
+static void fill_banner(uint32_t argb)
+{
+fill_bar(argb, 120U);
 }
 
 static void delay_sec(uint64_t sec)
@@ -274,12 +283,66 @@ uint32_t adler = (hi << 16) | lo;
 mmio_copy(image + 16, &adler, 4);
 }
 
-static void flush_dcache_range(uint64_t start, uint64_t end)
+static void dcache_clean_poc(uint64_t pa, uint64_t len)
 {
-uint64_t p = start & ~63ULL;
-for (; p < end; p += 64ULL)
+uint64_t ctr = READ_SYSREG(ctr_el0);
+uint64_t dmin = (ctr >> 16) & 0xfULL;
+uint64_t line = 4ULL << dmin;
+if (line < 16ULL)
+line = 64ULL;
+uint64_t p = pa & ~(line - 1ULL);
+uint64_t end = pa + len;
+for (; p < end; p += line)
 __asm__ volatile("dc civac, %0" :: "r" (p) : "memory");
-__asm__ volatile("dsb sy" ::: "memory");
+__asm__ volatile("dsb sy\nisb" ::: "memory");
+}
+
+static uint32_t crc32_buf(const void *p, uint64_t len)
+{
+const volatile uint8_t *buf = (const volatile uint8_t *)p;
+for (uint32_t i = 0; i < 256U; i++) {
+uint32_t c = i;
+for (int k = 0; k < 8; k++)
+c = (c & 1U) ? (0xEDB88320U ^ (c >> 1)) : (c >> 1);
+crc32_tab[i] = c;
+}
+uint32_t crc = 0xFFFFFFFFU;
+for (uint64_t i = 0; i < len; i++)
+crc = crc32_tab[(crc ^ buf[i]) & 0xFFU] ^ (crc >> 8);
+return crc ^ 0xFFFFFFFFU;
+}
+
+static uint64_t place_ramdisk(uint64_t kern_hi, uint64_t *out_size)
+{
+uint64_t rd_raw = (uint64_t)(uintptr_t)ramdisk_size;
+uint64_t rd_pa = (kern_hi + PAGE_SIZE_MAX - 1ULL) & ~(PAGE_SIZE_MAX - 1ULL);
+uint64_t rd_size = (rd_raw + PAGE_SIZE_MAX - 1ULL) & ~(PAGE_SIZE_MAX - 1ULL);
+
+if (rd_raw == 0) {
+printk(KERN_ERR, "[xnu] empty embedded ramdisk! halting.\n");
+fill_banner(0xffff0000U);
+for (;;) __asm__ volatile("wfe");
+}
+
+aligned_zero((void *)(uintptr_t)rd_pa, rd_size);
+aligned_copy((void *)(uintptr_t)rd_pa, ramdisk, rd_raw);
+
+uint32_t got_crc = crc32_buf((const void *)(uintptr_t)rd_pa, rd_raw);
+print_hex("rd_pa        ", rd_pa);
+print_hex("rd_size      ", rd_size);
+print_hex("rd_crc32     ", got_crc);
+
+#ifdef MD0_CRC32
+if (got_crc != (uint32_t)MD0_CRC32) {
+print_hex("expected_crc ", (uint32_t)MD0_CRC32);
+printk(KERN_ERR, "[xnu] md0 CRC32 mismatch! halting.\n");
+fill_banner(0xffff0000U);
+for (;;) __asm__ volatile("wfe");
+}
+#endif
+fill_bar(0xff00ff00U, 64U);
+*out_size = rd_size;
+return rd_pa;
 }
 
 __attribute__((noreturn)) static void drop_el2_and_jump(uint64_t entry_pa, uint64_t ba_pa)
@@ -387,9 +450,6 @@ for (;;) __asm__ volatile("wfe");
 uint64_t slide = PHYS_BASE - KERNEL_VIRT_BASE;
 uint64_t kern_lo = vm_lo + slide;
 uint64_t kern_hi = (vm_hi + slide + PAGE_SIZE_MAX - 1ULL) & ~(PAGE_SIZE_MAX - 1ULL);
-uint64_t dt_pa = kern_hi;
-uint64_t ba_pa = dt_pa + DT_MAX_SIZE;
-uint64_t top = ba_pa + PAGE_SIZE_MAX;
 uint64_t entry_pa = entry_va + slide;
 
 printk(KERN_INFO, "[xnu] loading segments to physBase 0x100000000...\n");
@@ -404,6 +464,18 @@ uint8_t *dst = (uint8_t *)(uintptr_t)(sg->vmaddr + slide);
 aligned_zero(dst, sg->vmsize);
 if (sg->filesize > 0)
 aligned_copy(dst, kernel + sg->fileoff, sg->filesize);
+}
+
+uint64_t rd_size = 0;
+uint64_t rd_pa = place_ramdisk(kern_hi, &rd_size);
+uint64_t dt_pa = rd_pa + rd_size;
+uint64_t ba_pa = dt_pa + DT_MAX_SIZE;
+uint64_t top = ba_pa + PAGE_SIZE_MAX;
+
+if (top >= PANIC_LOG_BASE) {
+printk(KERN_ERR, "[xnu] kernel + ramdisk exceeds RAM window! halting.\n");
+fill_banner(0xffff0000U);
+for (;;) __asm__ volatile("wfe");
 }
 
 aligned_zero((void *)(uintptr_t)PANIC_LOG_BASE, PANIC_LOG_SIZE);
@@ -482,6 +554,9 @@ dt_prop(&dt_w, "nvram-proxy-data", nvram_image, sizeof(nvram_image));
 dt_begin(&dt_w, "manifest-properties");
 dt_end(&dt_w);
 dt_begin(&dt_w, "memory-map");
+dt_ramdisk[0] = rd_pa;
+dt_ramdisk[1] = rd_size;
+dt_prop(&dt_w, "RAMDisk", (const void *)(uintptr_t)dt_ramdisk, sizeof(dt_ramdisk));
 dt_end(&dt_w);
 dt_end(&dt_w);
 printk(KERN_INFO, "[dt2] chosen+nvram done\n");
@@ -550,8 +625,9 @@ dt_end(&dt_w);
 dt_end(&dt_w);
 printk(KERN_INFO, "[dt3] ADT complete\n");
 
-if (dt_w.overflow) {
+if (dt_w.overflow || (uint64_t)(dt_w.cur - dt_w.base) > DT_MAX_SIZE) {
 printk(KERN_ERR, "[xnu] ADT overflow! halting.\n");
+fill_banner(0xffff0000U);
 for (;;) __asm__ volatile("wfe");
 }
 uint32_t dt_len = (uint32_t)(dt_w.cur - dt_w.base);
@@ -575,7 +651,7 @@ ba->machineType = 0;
 ba->deviceTreeP = dt_pa - slide;
 ba->deviceTreeLength = dt_len;
 {
-static const char cmd[] = "debug=0x8 -v cpus=1 ";
+static const char cmd[] = "debug=0x8 -v cpus=1 rd=md0 ";
 mmio_copy((void *)(uintptr_t)ba->commandLine, cmd, sizeof(cmd));
 }
 printk(KERN_INFO, "[dt4] boot_args complete\n");
@@ -587,9 +663,8 @@ print_hex("top          ", top);
 print_hex("entry_pa     ", entry_pa);
 printk(KERN_INFO, "[xnu] flushing caches and dropping EL2 -> EL1...\n");
 
-flush_dcache_range(kern_lo, top);
-flush_dcache_range(PANIC_LOG_BASE, PANIC_LOG_BASE + PANIC_LOG_SIZE);
-fill_banner(0xff00ff00U);
+dcache_clean_poc(kern_lo, top - kern_lo);
+dcache_clean_poc(PANIC_LOG_BASE, PANIC_LOG_SIZE);
 delay_sec(2);
 drop_el2_and_jump(entry_pa, ba_pa);
 }
