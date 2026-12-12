@@ -71,6 +71,11 @@ extern const uint8_t ramdisk_size[];
 #define PSCI_AFFINITY_OFF  1LL
 #define PSCI_NOT_SUPPORTED (-1LL)
 
+#define UFS_BASE           0x20200000ULL
+#define UFS_AP_APB_EN      0x2000000CULL
+#define UFS_AP_AHB_CLK     0x20403124ULL
+#define UFS_AON_APB_EN     0x64000004ULL
+
 #define MH_MAGIC_64        0xFEEDFACFU
 #define LC_UNIXTHREAD      0x5U
 #define LC_SEGMENT_64      0x19U
@@ -128,6 +133,7 @@ static volatile uint64_t dt_pram_reg[2];
 static volatile uint64_t dt_ranges[3];
 static volatile uint64_t dt_gic_reg[4];
 static volatile uint64_t dt_ramdisk[2];
+static uint32_t dt_ufs_probe[11];
 static uint32_t crc32_tab[256];
 
 static __attribute__((noinline)) void mmio_zero(void *dst, uint64_t n)
@@ -358,6 +364,57 @@ static void fill_banner(uint32_t argb)
 fill_bar(argb, 120U);
 }
 
+static void draw_rgb_check(void)
+{
+	volatile uint32_t *fb = (volatile uint32_t *)(uintptr_t)FB_BASE;
+	for (uint32_t y = 64U; y < 96U; y++) {
+		volatile uint32_t *row = fb + y * FB_WIDTH;
+		for (uint32_t x = 0; x < FB_WIDTH; x++) {
+			if (x < FB_WIDTH / 3U)
+				row[x] = 0x00FF0000U;
+			else if (x < (FB_WIDTH * 2U) / 3U)
+				row[x] = 0x0000FF00U;
+			else
+				row[x] = 0x000000FFU;
+		}
+	}
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+
+static void probe_ufs_ro(void)
+{
+	uint32_t aon_ufs = mmio_read32(UFS_AON_APB_EN);
+	uint32_t apb_ufs = mmio_read32(UFS_AP_APB_EN);
+	uint32_t ahb_ufs = mmio_read32(UFS_AP_AHB_CLK);
+
+	dt_ufs_probe[0] = aon_ufs;
+	dt_ufs_probe[1] = apb_ufs;
+	dt_ufs_probe[2] = ahb_ufs;
+
+	print_hex("ufs_aon_en   ", aon_ufs);
+	print_hex("ufs_apb_en   ", apb_ufs);
+	print_hex("ufs_ahb_clk  ", ahb_ufs);
+
+	if ((apb_ufs & 1U) && (aon_ufs & 0x1800U)) {
+		dt_ufs_probe[3] = mmio_read32(UFS_BASE + 0x00ULL);
+		dt_ufs_probe[4] = mmio_read32(UFS_BASE + 0x08ULL);
+		dt_ufs_probe[5] = mmio_read32(UFS_BASE + 0x30ULL);
+		dt_ufs_probe[6] = mmio_read32(UFS_BASE + 0x34ULL);
+		dt_ufs_probe[7] = mmio_read32(UFS_BASE + 0x60ULL);
+		dt_ufs_probe[8] = mmio_read32(UFS_BASE + 0x58ULL);
+		dt_ufs_probe[9] = mmio_read32(UFS_BASE + 0x50ULL);
+		dt_ufs_probe[10] = mmio_read32(UFS_BASE + 0x54ULL);
+		print_hex("ufs_cap      ", dt_ufs_probe[3]);
+		print_hex("ufs_ver      ", dt_ufs_probe[4]);
+		print_hex("ufs_hcs      ", dt_ufs_probe[5]);
+		print_hex("ufs_hce      ", dt_ufs_probe[6]);
+		print_hex("ufs_utrlrsr  ", dt_ufs_probe[7]);
+	} else {
+		for (unsigned i = 3U; i < 11U; i++)
+			dt_ufs_probe[i] = 0U;
+	}
+}
+
 static void delay_sec(uint64_t sec)
 {
 uint64_t freq = READ_SYSREG(cntfrq_el0);
@@ -555,6 +612,7 @@ for (;;) __asm__ volatile("wfe");
 }
 #endif
 fill_bar(0xff00ff00U, 64U);
+draw_rgb_check();
 *out_size = rd_size;
 return rd_pa;
 }
@@ -624,6 +682,7 @@ static int rmx3511_late_init(void)
 fill_banner(0xff00ffffU);
 printk(KERN_INFO, "\n\n=== RMX3511 XNU STAGE 3 LOADER ===\n");
 stop_watchdogs();
+probe_ufs_ro();
 
 uint64_t ksize = (uint64_t)(dtb - kernel);
 const struct mach_header_64 *mh = (const struct mach_header_64 *)kernel;
@@ -713,7 +772,7 @@ seed_buf[i] = (uint8_t)((st * 0x2545F4914F6CDD1DULL) >> 56);
 }
 printk(KERN_INFO, "[dt1] seed ready\n");
 
-static const char root_compat[] = "rmx3511\0AppleARM";
+static const char root_compat[] = "iPhone10,3\0AppleARM";
 static const uint8_t zero16[16] = { 0 };
 static const uint8_t fake_hash[48] = { 0x42 };
 static const uint8_t fake_mac[6] = { 0x02, 0x35, 0x11, 0x00, 0x00, 0x01 };
@@ -721,7 +780,7 @@ static const uint8_t fake_bt[6] = { 0x02, 0x35, 0x11, 0x00, 0x00, 0x02 };
 
 dt_begin(&dt_w, "device-tree");
 dt_prop(&dt_w, "compatible", root_compat, sizeof(root_compat));
-dt_prop_str(&dt_w, "model", "RMX3511");
+dt_prop_str(&dt_w, "model", "iPhone10,3");
 dt_prop_str(&dt_w, "platform-name", "ums9230");
 dt_prop_padded(&dt_w, "serial-number", "RMX3511XNU01", 32);
 dt_prop_padded(&dt_w, "mlb-serial-number", "RMX3511MLB000001", 32);
@@ -766,6 +825,7 @@ dt_prop_u32(&dt_w, "nvram-bank-size", NVRAM_BANK_SIZE);
 dt_prop_u32(&dt_w, "nvram-bank-count", 1);
 dt_prop_u32(&dt_w, "nvram-current-bank", 0);
 dt_prop(&dt_w, "nvram-proxy-data", nvram_image, sizeof(nvram_image));
+dt_prop(&dt_w, "rmx3511,ufs-probe", dt_ufs_probe, sizeof(dt_ufs_probe));
 dt_begin(&dt_w, "manifest-properties");
 dt_end(&dt_w);
 dt_begin(&dt_w, "memory-map");
@@ -781,7 +841,7 @@ dt_prop_u32(&dt_w, "kern.vm_compressor", 2);
 dt_end(&dt_w);
 
 dt_begin(&dt_w, "product");
-dt_prop_str(&dt_w, "product-name", "RMX3511");
+dt_prop_str(&dt_w, "product-name", "iPhone10,3");
 dt_prop_str(&dt_w, "artwork-display-gamut", "sRGB");
 dt_begin(&dt_w, "haptics");
 dt_end(&dt_w);

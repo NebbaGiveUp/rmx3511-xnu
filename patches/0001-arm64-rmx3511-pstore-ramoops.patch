@@ -20,10 +20,10 @@ index 3e45a22..0993a25 100644
  	}
 diff --git a/osfmk/arm64/rmx3511_pstore.c b/osfmk/arm64/rmx3511_pstore.c
 new file mode 100644
-index 0000000..b8d5d3d
+index 0000000..50974d9
 --- /dev/null
 +++ b/osfmk/arm64/rmx3511_pstore.c
-@@ -0,0 +1,183 @@
+@@ -0,0 +1,206 @@
 +/*
 + * RMX3511 (Unisoc T616 / ums9230) persistent RAM console (ramoops / pstore).
 + *
@@ -159,9 +159,17 @@ index 0000000..b8d5d3d
 +	uint64_t daif;
 +	bool locked;
 +
-+	if (SecureDTFindEntry("name", "product", &entry) != kSuccess ||
-+	    SecureDTGetProperty(entry, "product-name", &prop, &prop_len) != kSuccess ||
-+	    prop_len < 7 || memcmp(prop, "RMX3511", 7) != 0) {
++	bool is_rmx3511 = false;
++	if (SecureDTLookupEntry(NULL, "/chosen", &entry) == kSuccess &&
++	    SecureDTGetProperty(entry, "darwin-board", &prop, &prop_len) == kSuccess &&
++	    prop_len >= 7 && memcmp(prop, "rmx3511", 7) == 0) {
++		is_rmx3511 = true;
++	} else if (SecureDTFindEntry("name", "product", &entry) == kSuccess &&
++	    SecureDTGetProperty(entry, "product-name", &prop, &prop_len) == kSuccess &&
++	    prop_len >= 7 && memcmp(prop, "RMX3511", 7) == 0) {
++		is_rmx3511 = true;
++	}
++	if (!is_rmx3511) {
 +		pstore_disabled = true;
 +		return;
 +	}
@@ -205,6 +213,21 @@ index 0000000..b8d5d3d
 +		os_atomic_store(&pstore_lock, 0U, release);
 +	}
 +	__builtin_arm_wsr64("DAIF", daif);
++
++	if (SecureDTLookupEntry(NULL, "/chosen", &entry) == kSuccess &&
++	    SecureDTGetProperty(entry, "rmx3511,ufs-probe", &prop, &prop_len) == kSuccess &&
++	    prop_len >= 11U * sizeof(uint32_t)) {
++		const uint32_t *u = (const uint32_t *)prop;
++		char line[220];
++		int n = snprintf(line, sizeof(line),
++		    "[rmx3511-ufs] aon=0x%x apb=0x%x ahb=0x%x cap=0x%x ver=0x%x hcs=0x%x hce=0x%x rsr=0x%x dbr=0x%x ba=0x%x:%x\n",
++		    u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7], u[8], u[10], u[9]);
++		if (n > 0) {
++			for (int i = 0; i < n && i < (int)sizeof(line); i++) {
++				rmx3511_pstore_putc(line[i]);
++			}
++		}
++	}
 +}
 +STARTUP(KMEM, STARTUP_RANK_LAST, rmx3511_pstore_init);
 diff --git a/osfmk/conf/files.arm64 b/osfmk/conf/files.arm64
