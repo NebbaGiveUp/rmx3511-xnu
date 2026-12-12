@@ -14,6 +14,7 @@ if [ "$MD0_MODE" = "stage5" ] || [ "$MD0_MODE" = "stage6" ]; then
     L="${XNU_CLANG_DIR:-/usr/bin}"
     XNU_CC="$XNU_ROOT/xnu-12377-hakios-deps/host/bin/xnu-clang"
     SDK="$XNU_ROOT/sdks/iPhoneOS16.5.sdk"
+    XNU_DYN=("$XNU_CC" -arch arm64 -isysroot "$SDK" -Wl,-adhoc_codesign -O1)
     IOS_DIR="${IOS_DIR:-$XNU_ROOT/ios165}"
     PLACE="$HAKIOS/kernel/host/llvm/place-kernel.py"
     W="$(mktemp -d)"
@@ -30,15 +31,44 @@ if [ "$MD0_MODE" = "stage5" ] || [ "$MD0_MODE" = "stage6" ]; then
         local src="$1" dst="$2" name
         name="$(basename "$dst")"
         IPHONEOS_DEPLOYMENT_TARGET=16.5 "$L/clang" $CFLAGS -c "$src" -o "$W/obj/$name.o"
-        "$L/ld64.lld" -arch arm64 -platform_version 2 16.5 16.5 -e _start -no_adhoc_codesign -no_fixup_chains -o "$W/obj/$name.lld" "$W/obj/$name.o" "$W/obj/mini.o" "$W/obj/start.o"
+        "$L/ld64.lld" -arch arm64 -platform_version 2 16.5 16.5 -e _start -adhoc_codesign -no_fixup_chains -o "$W/obj/$name.lld" "$W/obj/$name.o" "$W/obj/mini.o" "$W/obj/start.o"
         python3 "$PLACE" --program "$W/obj/$name.lld" "$dst" >/dev/null
+        python3 - "$dst" <<'PY'
+import hashlib, struct, sys
+
+path = sys.argv[1]
+data = bytearray(open(path, "rb").read())
+ncmds = struct.unpack_from("<I", data, 16)[0]
+at = 32
+for _ in range(ncmds):
+    cmd, sz = struct.unpack_from("<II", data, at)
+    if cmd == 0x1d:  # LC_CODE_SIGNATURE
+        cs_off, _ = struct.unpack_from("<II", data, at + 8)
+        sb_magic, _, cnt = struct.unpack_from(">III", data, cs_off)
+        assert sb_magic == 0xFADE0CC0, f"unexpected SuperBlob magic {sb_magic:#x}"
+        for i in range(cnt):
+            slot_type, slot_off = struct.unpack_from(">II", data, cs_off + 12 + i * 8)
+            if slot_type == 0:
+                cd_off = cs_off + slot_off
+                cd_magic, _, _, _, hash_off, _, _, n_code, code_limit, hash_size, hash_type, _, page_shift = struct.unpack_from(">9I4B", data, cd_off)
+                assert cd_magic == 0xFADE0C02 and hash_type == 2 and hash_size == 32
+                ps = 1 << page_shift
+                for p in range(n_code):
+                    chunk = data[p * ps : min((p + 1) * ps, code_limit)]
+                    data[cd_off + hash_off + p * 32 : cd_off + hash_off + (p + 1) * 32] = hashlib.sha256(chunk).digest()
+        break
+    at += sz
+else:
+    raise SystemExit(f"missing LC_CODE_SIGNATURE in {path}")
+open(path, "wb").write(data)
+PY
         chmod 755 "$dst"
     }
 
     build_static "$REPO_DIR/loader/stage0_rmx3511.c" "$W/root/sbin/launchd"
     build_static "$HAKIOS/init/init.c" "$W/root/sbin/init"
     build_static "$HAKIOS/init/child.c" "$W/root/bin/child"
-    "$XNU_CC" -arch arm64 -isysroot "$SDK" -O1 -o "$W/root/bin/hello_dyn" "$US/src/hello_dyn.c"
+    "${XNU_DYN[@]}" -o "$W/root/bin/hello_dyn" "$US/src/hello_dyn.c"
     chmod 755 "$W/root/bin/hello_dyn"
 
     cp "$IOS_DIR/var.skel" "$W/root/etc/var.skel"
@@ -49,22 +79,22 @@ if [ "$MD0_MODE" = "stage5" ] || [ "$MD0_MODE" = "stage6" ]; then
         cp "$US/rc.darwin" "$W/root/etc/rc"
     else
         echo "HakiOS RMX3511 Stage 6 SpringBoard ($(date +%Y-%m-%d_%H:%M))" > "$W/root/etc/motd"
-        "$XNU_CC" -arch arm64 -isysroot "$SDK" -O1 -framework CoreFoundation -o "$W/root/bin/svc_test" "$US/src/svc_test.c"
-        "$XNU_CC" -arch arm64 -isysroot "$SDK" -O1 -Wno-four-char-constants -framework CoreFoundation -framework IOSurface -o "$W/root/bin/surf_test" "$US/src/surf_test.c"
-        "$XNU_CC" -arch arm64 -isysroot "$SDK" -O1 -framework CoreFoundation -lMobileGestalt -o "$W/root/bin/mg_test" "$US/src/mg_test.c"
-        "$XNU_CC" -arch arm64 -isysroot "$SDK" -O1 -o "$W/root/bin/cpu_test" "$US/src/cpu_test.c"
-        "$XNU_CC" -arch arm64 -isysroot "$SDK" -O1 -o "$W/root/bin/thermald" "$US/src/thermald.c"
-        "$XNU_CC" -arch arm64 -isysroot "$SDK" -O1 -o "$W/root/bin/rwtouch" "$US/src/rwtouch.c"
+        "${XNU_DYN[@]}" -framework CoreFoundation -o "$W/root/bin/svc_test" "$US/src/svc_test.c"
+        "${XNU_DYN[@]}" -Wno-four-char-constants -framework CoreFoundation -framework IOSurface -o "$W/root/bin/surf_test" "$US/src/surf_test.c"
+        "${XNU_DYN[@]}" -framework CoreFoundation -lMobileGestalt -o "$W/root/bin/mg_test" "$US/src/mg_test.c"
+        "${XNU_DYN[@]}" -o "$W/root/bin/cpu_test" "$US/src/cpu_test.c"
+        "${XNU_DYN[@]}" -o "$W/root/bin/thermald" "$US/src/thermald.c"
+        "${XNU_DYN[@]}" -o "$W/root/bin/rwtouch" "$US/src/rwtouch.c"
         chmod 755 "$W/root/bin/"*
 
-        "$XNU_CC" -arch arm64 -isysroot "$SDK" -O1 -I"$US/src" -dynamiclib -install_name /hakios/lib/libhakios.dylib -framework CoreFoundation -framework IOKit -lobjc -o "$W/root/lib/libhakios.dylib" "$US/src/inject.c"
-        "$XNU_CC" -arch arm64 -isysroot "$SDK" -O1 -I"$US/src" -dynamiclib -install_name /hakios/lib/libhakios-sb.dylib -framework CoreFoundation -framework IOKit -lobjc -o "$W/root/lib/libhakios-sb.dylib" "$US/src/inject_sb.c"
+        "${XNU_DYN[@]}" -I"$US/src" -dynamiclib -install_name /hakios/lib/libhakios.dylib -framework CoreFoundation -framework IOKit -lobjc -o "$W/root/lib/libhakios.dylib" "$US/src/inject.c"
+        "${XNU_DYN[@]}" -I"$US/src" -dynamiclib -install_name /hakios/lib/libhakios-sb.dylib -framework CoreFoundation -framework IOKit -lobjc -o "$W/root/lib/libhakios-sb.dylib" "$US/src/inject_sb.c"
         chmod 755 "$W/root/lib/"*.dylib
 
         printf "%s\n" "/hakios/lib/libhakios.dylib backboardd containermanagerd containermanagerd_system" "/hakios/lib/libhakios-sb.dylib SpringBoard" > "$W/root/etc/inject.conf"
         cp "$US/rc.launchd" "$W/root/etc/rc"
         cp "$US/rc.jobs" "$W/root/etc/rc.jobs"
-        : > "$W/root/etc/quiet"
+        [ "${QUIET:-1}" = 1 ] && : > "$W/root/etc/quiet"
 
         ZONE=$(timedatectl show -p Timezone --value 2>/dev/null || readlink /etc/localtime 2>/dev/null | sed "s#.*/zoneinfo/##" || true); ZONE=${ZONE:-UTC}
         sed -i -e "s|^l\t/usr/share/zoneinfo\t/private/var/db/timezone/zoneinfo\$|l\t/usr/share/zoneinfo.default\t/private/var/db/timezone/zoneinfo|" -e "s|^l\t/var/db/timezone/zoneinfo/[^\t]*\t/private/var/db/timezone/localtime\$|l\t/var/db/timezone/zoneinfo/$ZONE\t/private/var/db/timezone/localtime|" "$W/root/etc/var.skel"
