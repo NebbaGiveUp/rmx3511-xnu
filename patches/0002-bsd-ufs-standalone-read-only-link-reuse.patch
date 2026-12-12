@@ -1,0 +1,557 @@
+diff --git a/bsd/dev/board/ufs.c b/bsd/dev/board/ufs.c
+index efb5d3b..bf090d1 100644
+--- a/bsd/dev/board/ufs.c
++++ b/bsd/dev/board/ufs.c
+@@ -41,6 +41,7 @@
+ #include <mach/mach_types.h>
+ #include <mach/vm_param.h>
+ #include <miscfs/devfs/devfs.h>
++#include <pexpert/device_tree.h>
+ #include <pexpert/pexpert.h>
+ #include <sys/buf.h>
+ #include <sys/conf.h>
+@@ -178,7 +179,7 @@ static volatile bool ufs_closing;      /* the run is ending: nothing more is ask
+ static volatile bool ufs_asking;       /* a request is about to be raised, or raised and not answered (see hakios_ufs_close) */
+ static uint32_t ufs_bsize[BLOCK_MAX_PARTS];   /* the block size each device is counted in (spec_open sets 512) */
+ static int ufs_bmajor = -1, ufs_cmajor = -1;
+-static bool ufs_ready, ufs_dead;
++static bool ufs_ready, ufs_dead, ufs_standalone;
+ static uint64_t ufs_requests, ufs_errors, ufs_bytes, ufs_wait_us;
+ static uint64_t ufs_async, ufs_async_inline, ufs_queue_most;  /* requests that do not wait (ufs_workers) */
+ static uint64_t ufs_copy_us;                    /* copying out of the loader's buffer */
+@@ -545,9 +546,15 @@ ufs_read_mailbox(uint32_t part, uint64_t offset, uint8_t *dst, uint64_t len)
+ 	static uint8_t *bounce;
+ 	int error = 0;
+ 
++	if (ufs_standalone || ufs_page == NULL) {
++		return EIO;
++	}
+ 	if (bounce == NULL) {
+ 		bounce = kalloc_data(ufs_buffer_size, Z_WAITOK);
+-		if (bounce == NULL) {
++		if (ufs_standalone || ufs_page == NULL) {
++		return EIO;
++	}
++	if (bounce == NULL) {
+ 			return ENOMEM;
+ 		}
+ 	}
+@@ -852,6 +859,9 @@ ufs_var_io(bool write, uint64_t offset, uint8_t *p, uint64_t len)
+ 		return ufs_var_write_blocks(offset, p, len);
+ 	}
+ 	bounce = kalloc_data(ufs_buffer_size, Z_WAITOK);
++	if (ufs_standalone || ufs_page == NULL) {
++		return EIO;
++	}
+ 	if (bounce == NULL) {
+ 		return ENOMEM;
+ 	}
+@@ -1209,6 +1219,9 @@ ufs_cread(dev_t dev, struct uio *uio, __unused int ioflag)
+ 		return EINVAL;
+ 	}
+ 	bounce = kalloc_data(ufs_buffer_size, Z_WAITOK);
++	if (ufs_standalone || ufs_page == NULL) {
++		return EIO;
++	}
+ 	if (bounce == NULL) {
+ 		return ENOMEM;
+ 	}
+@@ -1254,7 +1267,10 @@ ufs_cwrite(dev_t dev, struct uio *uio, __unused int ioflag)
+ 			return EINVAL;
+ 		}
+ 		bounce = kalloc_data(ufs_buffer_size, Z_WAITOK);
+-		if (bounce == NULL) {
++		if (ufs_standalone || ufs_page == NULL) {
++		return EIO;
++	}
++	if (bounce == NULL) {
+ 			return ENOMEM;
+ 		}
+ 		while (error == 0 && uio_resid(uio) > 0) {
+@@ -1283,6 +1299,9 @@ ufs_cwrite(dev_t dev, struct uio *uio, __unused int ioflag)
+ 		return EINVAL;
+ 	}
+ 	bounce = kalloc_data(ufs_buffer_size, Z_WAITOK);
++	if (ufs_standalone || ufs_page == NULL) {
++		return EIO;
++	}
+ 	if (bounce == NULL) {
+ 		return ENOMEM;
+ 	}
+@@ -2003,6 +2022,197 @@ ufs_watch_start(void)
+ 
+ /* ---- bringing it up ---- */
+ 
++static uint32_t
++ufs_register_devs(void)
++{
++	uint32_t made = 0;
++
++	ufs_bmajor = bdevsw_add(-1, &ufs_bdevsw);
++	ufs_cmajor = ufs_bmajor < 0 ? -1 : cdevsw_add_with_bdev(-1, &ufs_cdevsw, ufs_bmajor);
++	if (ufs_cmajor < 0) {
++		printf("ufs: no device numbers to be had\n");
++		return 0;
++	}
++	for (uint32_t i = 0; i < ufs_parts; i++) {
++		char name[48];
++
++		ufs_bsize[i] = ufs_page->part[i].block_size;
++		if (ufs_page->part[i].flags & BLOCK_PART_UNIT) {
++			continue;
++		}
++		snprintf(name, sizeof(name), "ufs_%s", ufs_page->part[i].name);
++		if (devfs_make_node(makedev(ufs_bmajor, i), DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "%s", name) == NULL) {
++			printf("ufs: no node for %s (the same name twice?)\n", name);
++			continue;
++		}
++		snprintf(name, sizeof(name), "rufs_%s", ufs_page->part[i].name);
++		(void)devfs_make_node(makedev(ufs_cmajor, i), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "%s", name);
++		made++;
++	}
++	ufs_ready = true;
++	for (uint32_t i = 0; i < ufs_parts; i++) {
++		if (!(ufs_page->part[i].flags & BLOCK_PART_UNIT) && strncmp((const char *)ufs_page->part[i].name, "darwin", 7) == 0) {
++			(void)hakios_media_publish("disk0", ufs_page->part[i].blocks * ufs_page->part[i].block_size,
++			    ufs_page->part[i].block_size, ufs_bmajor, (int)i);
++			break;
++		}
++	}
++	return made;
++}
++
++static void
++hakios_ufs_init_standalone(void)
++{
++	DTEntry chosen;
++	const void *prop;
++	unsigned int plen = 0;
++	const uint32_t *u;
++	uint8_t *gpt;
++	uint64_t entries_lba;
++	uint32_t count, esize, header_size, want_crc, got_crc, nparts = 0, made;
++	int boot_a_idx = -1;
++
++	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
++	    SecureDTGetProperty(chosen, "rmx3511,ufs-probe", &prop, &plen) != kSuccess ||
++	    plen < 11u * sizeof(uint32_t)) {
++		return;
++	}
++	u = (const uint32_t *)prop;
++	if ((u[6] & 1u) == 0 || (u[5] & 3u) != 3u) {
++		printf("ufs: standalone: controller not left ready by bootloader (hce=%#x hcs=%#x)\n", u[6], u[5]);
++		return;
++	}
++	if (!ufshc_probe_standalone(0x20200000ULL) || ufshc_switch_in(true) != 0) {
++		printf("ufs: standalone: ufshc probe or slot-0 proof failed\n");
++		return;
++	}
++	ufshc_set_luns(1u << 0);
++
++	gpt = kalloc_data(34u * 4096u, Z_WAITOK | Z_ZERO);
++	if (gpt == NULL) {
++		return;
++	}
++	if (ufshc_read(0, 0, gpt, 34u * 4096u) != 0) {
++		printf("ufs: standalone: failed to read LUN 0 GPT blocks 0..33\n");
++		kfree_data(gpt, 34u * 4096u);
++		return;
++	}
++	if (memcmp(gpt + 4096, "EFI PART", 8) != 0) {
++		printf("ufs: standalone: no EFI PART signature on LUN 0 LBA 1\n");
++		kfree_data(gpt, 34u * 4096u);
++		return;
++	}
++	header_size = *(uint32_t *)(gpt + 4096 + 12);
++	want_crc = *(uint32_t *)(gpt + 4096 + 16);
++	*(uint32_t *)(gpt + 4096 + 16) = 0;
++	got_crc = (header_size >= 92u && header_size <= 4096u) ? crc32(0, gpt + 4096, header_size) : ~want_crc;
++	if (got_crc != want_crc) {
++		printf("ufs: standalone: bad GPT header CRC (got %08x want %08x)\n", got_crc, want_crc);
++		kfree_data(gpt, 34u * 4096u);
++		return;
++	}
++	entries_lba = *(uint64_t *)(gpt + 4096 + 72);
++	count = *(uint32_t *)(gpt + 4096 + 80);
++	esize = *(uint32_t *)(gpt + 4096 + 84);
++	if (esize < 128u || entries_lba < 2u || entries_lba >= 34u || count == 0) {
++		printf("ufs: standalone: invalid GPT geometry (lba=%llu count=%u esize=%u)\n", entries_lba, count, esize);
++		kfree_data(gpt, 34u * 4096u);
++		return;
++	}
++
++	ufs_page = kalloc_data(sizeof(struct loader_block), Z_WAITOK | Z_ZERO);
++	if (ufs_page == NULL) {
++		kfree_data(gpt, 34u * 4096u);
++		return;
++	}
++	ufs_standalone = true;
++	ufs_buffer_size = 256u * 1024u;
++	memset(ufs_lun, 0xff, sizeof(ufs_lun));
++
++	for (uint32_t i = 0; i < count && nparts < BLOCK_MAX_PARTS; i++) {
++		uint64_t byte_off = entries_lba * 4096u + (uint64_t)i * esize;
++		if (byte_off + 128u > 34u * 4096u) {
++			break;
++		}
++		const uint8_t *ent = gpt + byte_off;
++		uint64_t guid_lo = 0, guid_hi = 0, first_lba = 0, last_lba = 0;
++		memcpy(&guid_lo, ent, 8);
++		memcpy(&guid_hi, ent + 8, 8);
++		if (guid_lo == 0 && guid_hi == 0) {
++			continue;
++		}
++		memcpy(&first_lba, ent + 32, 8);
++		memcpy(&last_lba, ent + 40, 8);
++		if (last_lba < first_lba) {
++			continue;
++		}
++
++		volatile struct loader_block_part *p = &ufs_page->part[nparts];
++		char pname[36];
++		unsigned ni = 0;
++		for (unsigned k = 0; k < 35u; k++) {
++			uint16_t ch = (uint16_t)ent[56 + 2u * k] | ((uint16_t)ent[56 + 2u * k + 1u] << 8);
++			if (ch == 0) {
++				break;
++			}
++			pname[ni++] = (ch >= 0x20u && ch < 0x7fu) ? (char)ch : '_';
++		}
++		pname[ni] = '\0';
++		if (ni == 0) {
++			continue;
++		}
++		for (unsigned k = 0; k <= ni && k < sizeof(p->name); k++) {
++			p->name[k] = pname[k];
++		}
++		p->block_size = 4096u;
++		p->blocks = last_lba - first_lba + 1u;
++		p->start_lba = first_lba;
++		p->unit = 0;
++		p->lun = 0;
++		p->flags = 0;
++		ufs_lun[nparts] = 0;
++		ufs_lun_offset[nparts] = first_lba * 4096u;
++		if (strcmp(pname, "boot_a") == 0) {
++			boot_a_idx = (int)nparts;
++		}
++		if (strcmp(pname, "boot_a") == 0 || strcmp(pname, "my_preload") == 0 ||
++		    strcmp(pname, "super") == 0 || strcmp(pname, "userdata") == 0) {
++			printf("ufs: standalone: part[%u] %-12s lba=%llu..%llu (%llu MB)\n",
++			    nparts, pname, first_lba, last_lba, (p->blocks * 4096u) >> 20);
++		}
++		nparts++;
++	}
++	kfree_data(gpt, 34u * 4096u);
++
++	ufs_parts = nparts;
++	ufs_page->parts = nparts;
++	ufs_native_luns = 1;
++	ufs_native_mapped = true;
++	ufs_native_on = true;
++	ufs_write_part = -1;
++
++	made = ufs_register_devs();
++	printf("ufs: standalone: %u GPT partitions on LUN 0 as /dev/ufs_NAME and /dev/rufs_NAME (READ-ONLY)\n", made);
++	ufs_workers_start();
++
++	if (boot_a_idx >= 0) {
++		uint8_t *blk = kalloc_data(4096u, Z_WAITOK | Z_ZERO);
++		if (blk != NULL) {
++			if (ufs_read((uint32_t)boot_a_idx, 0, blk, 4096u) == 0) {
++				printf("ufs: standalone: boot_a[0..15] = %02x %02x %02x %02x %02x %02x %02x %02x '%c%c%c%c'\n",
++				    blk[0], blk[1], blk[2], blk[3], blk[4], blk[5], blk[6], blk[7],
++				    (blk[0] >= 32 && blk[0] < 127) ? blk[0] : '.',
++				    (blk[1] >= 32 && blk[1] < 127) ? blk[1] : '.',
++				    (blk[2] >= 32 && blk[2] < 127) ? blk[2] : '.',
++				    (blk[3] >= 32 && blk[3] < 127) ? blk[3] : '.');
++			} else {
++				printf("ufs: standalone: boot_a read failed\n");
++			}
++			kfree_data(blk, 4096u);
++		}
++	}
++}
++
+ void
+ hakios_ufs_init(void)
+ {
+@@ -2011,7 +2221,8 @@ hakios_ufs_init(void)
+ 	vm_offset_t base;
+ 
+ 	if (!PE_parse_boot_argn("ufs_shared_pa", &pa, sizeof(pa)) || pa == 0) {
+-		return;                 /* the loader was not asked for ufs=2: there is nothing to read through */
++		hakios_ufs_init_standalone();
++		return;                 /* no ufs_shared_pa: try standalone read-only link-reuse probe */
+ 	}
+ 	base = ml_io_map_unmappable((vm_offset_t)(pa & ~(UFS_PAGE - 1)),
+ 	    ((pa & (UFS_PAGE - 1)) + sizeof(struct loader_block) + sizeof(struct loader_watch) + UFS_PAGE - 1) & ~(UFS_PAGE - 1),
+@@ -2036,37 +2247,7 @@ hakios_ufs_init(void)
+ 	ufs_seq = ufs_page->answer.answered;      /* a loader that served an earlier kernel counts on from there */
+ 	ufs_watch_start();
+ 
+-	ufs_bmajor = bdevsw_add(-1, &ufs_bdevsw);
+-	ufs_cmajor = ufs_bmajor < 0 ? -1 : cdevsw_add_with_bdev(-1, &ufs_cdevsw, ufs_bmajor);
+-	if (ufs_cmajor < 0) {
+-		printf("ufs: no device numbers to be had\n");
+-		return;
+-	}
+-	for (uint32_t i = 0; i < ufs_parts; i++) {
+-		char name[48];
+-
+-		ufs_bsize[i] = ufs_page->part[i].block_size;
+-		if (ufs_page->part[i].flags & BLOCK_PART_UNIT) {
+-			continue;               /* the units are for this kernel's own driver to be checked against */
+-		}
+-		snprintf(name, sizeof(name), "ufs_%s", ufs_page->part[i].name);
+-		if (devfs_make_node(makedev(ufs_bmajor, i), DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "%s", name) == NULL) {
+-			printf("ufs: no node for %s (the same name twice?)\n", name);
+-			continue;
+-		}
+-		snprintf(name, sizeof(name), "rufs_%s", ufs_page->part[i].name);
+-		(void)devfs_make_node(makedev(ufs_cmajor, i), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "%s", name);
+-		made++;
+-	}
+-	ufs_ready = true;
+-	/* darwin, iOS's whole storage, as IOKit's disk0 (iokit/Kernel/BoardMedia.cpp: MobileGestalt's disk capacity) */
+-	for (uint32_t i = 0; i < ufs_parts; i++) {
+-		if (!(ufs_page->part[i].flags & BLOCK_PART_UNIT) && strncmp((const char *)ufs_page->part[i].name, "darwin", 7) == 0) {
+-			(void)hakios_media_publish("disk0", ufs_page->part[i].blocks * ufs_page->part[i].block_size,
+-			    ufs_page->part[i].block_size, ufs_bmajor, (int)i);
+-			break;
+-		}
+-	}
++	made = ufs_register_devs();
+ 	printf("ufs: %u partitions of the phone's storage as /dev/ufs_NAME and /dev/rufs_NAME, read only, "
+ 	    "through the loader's page at %llx and its %u KB buffer\n", made, pa, ufs_buffer_size >> 10);
+ 	ufs_workers_start();
+diff --git a/bsd/dev/board/ufshc.c b/bsd/dev/board/ufshc.c
+index 56960d6..f38d5ad 100644
+--- a/bsd/dev/board/ufshc.c
++++ b/bsd/dev/board/ufshc.c
+@@ -165,6 +165,9 @@ static bool hc_lost;                            /* this kernel's list was not se
+ static uint32_t hc_slot_buffer = SLOT_BUFFER_DEFAULT;
+ static uint32_t hc_lun_mask = 1;                /* the logical units reads may go to: LUN 0 */
+ static bool hc_usable;
++static bool hc_standalone;
++static volatile uint32_t hc_st_take_back, hc_st_list_in, hc_st_cnr;
++static uint32_t hc_st_sw_in, hc_st_sw_out;
+ static uint32_t hc_leave;                       /* ufs_native_leave=1 (a test): the list left in at the end, for the loader */
+ static volatile bool hc_in, hc_closed, hc_dead;
+ static uint32_t hc_is_in, hc_cnr_in;            /* IS and UTRLCNR when this kernel's list went in */
+@@ -1373,7 +1376,7 @@ ufshc_switch_in(bool prove)
+ 		no = "the loader has taken the controller back";
+ 	} else if (hc_retired & (1u << SLOT_PROOF)) {
+ 		no = "the proof's slot was cleared once, and its command may yet come back";
+-	} else {
++	} else if (!hc_standalone) {
+ 		no = hc_uefi_slot0(uefi_upiu, &uefi_dw0);
+ 	}
+ 	lo = hc_read(UFSHC_UTRLBA);
+@@ -1554,6 +1557,140 @@ SYSCTL_QUAD(_kern_hakios, OID_AUTO, ufs_native_write_errors, CTLFLAG_RD | CTLFLA
+ 
+ /* ---- the probe ---- */
+ 
++static bool
++hc_init_slots_and_poller(vm_offset_t area, uint32_t slots)
++{
++	hc_list_lo = (uint32_t)hc_loader.area_pa;
++	hc_list_hi = (uint32_t)(hc_loader.area_pa >> 32);
++	for (uint32_t i = 0; i < SLOTS; i++) {
++		struct hc_slot *s = &hc_slots[i];
++		struct hc_cmd c;
++
++		s->number = i;
++		s->utrd = (volatile uint32_t *)(area + 32 * i);
++		s->ucd = (volatile uint32_t *)(area + hc_loader.ucd_offset + i * hc_loader.ucd_size);
++		s->ucd_pa = hc_loader.area_pa + hc_loader.ucd_offset + i * hc_loader.ucd_size;
++		if (i >= 1 && i <= slots) {
++			vm_offset_t data = 0;
++
++			if (kmem_alloc_contig(kernel_map, &data, round_page(hc_slot_buffer), PAGE_MASK, 0, 0,
++			    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++				hc_say("ufs: native: not used: no memory for the slots' buffers\n");
++				return false;
++			}
++			s->data = (uint8_t *)data;
++			s->data_pa = kvtophys(data);
++			FlushPoC_DcacheRegion(data, hc_slot_buffer);
++		}
++		hc_make_tur(&c, 0, (uint8_t)i);
++		if (hc_place(s, &c, 0) != 0) {
++			hc_say("ufs: native: not used: slot %u would not take its TEST UNIT READY\n", i);
++			return false;
++		}
++	}
++	PE_parse_boot_argn("ufs_native_spin", &hc_spin_us, sizeof(hc_spin_us));
++	if (hc_spin_us > 5000) {
++		hc_spin_us = 5000;
++	}
++	{
++		thread_t th;
++
++		if (kernel_thread_start(hc_poller, NULL, &th) != KERN_SUCCESS) {
++			hc_say("ufs: native: not used: no poller thread\n");
++			return false;
++		}
++		thread_deallocate(th);
++	}
++	hc_nslots = slots;
++	hc_free = (uint32_t)(((1ULL << (slots + 1)) - 1) & ~1ULL);       /* slots 1..n */
++	hc_usable = true;
++	return true;
++}
++
++bool
++ufshc_probe_standalone(uint64_t hc_pa)
++{
++	uint32_t cap, ver, hcs, hce, is, base, baseu, db, rsr;
++	uint32_t slots = 31;
++	const uint32_t area_size = 0x10000;
++	vm_offset_t area_kern = 0, area;
++	uint64_t area_pa;
++	const char *no = NULL;
++
++	if (!hc_whitelist_selftest()) {
++		return false;
++	}
++	if (hc_pa == 0 || (hc_pa & 0xfff)) {
++		return false;
++	}
++	hc_standalone = true;
++	hc_at = hc_pa;
++	hc = ml_io_map(UFSHC_PHYS, UFSHC_SIZE);
++	cap = hc_read(UFSHC_CAP);
++	ver = hc_read(UFSHC_VER);
++	hcs = hc_read(UFSHC_HCS);
++	hce = hc_read(UFSHC_HCE);
++	is = hc_read(UFSHC_IS);
++	base = hc_read(UFSHC_UTRLBA);
++	baseu = hc_read(UFSHC_UTRLBAU);
++	db = hc_read(UFSHC_UTRLDBR);
++	rsr = hc_read(UFSHC_UTRLRSR);
++	hc_say("ufs: native: standalone at %llx: CAP %08x (%u slots, 64-bit %s), VER %08x, HCE %08x, HCS %08x, IS %08x, list %08x:%08x, db %08x, rsr %08x\n",
++	    UFSHC_PHYS, cap, CAP_NUTRS(cap), (cap & CAP_64AS) ? "yes" : "no", ver, hce, hcs, is, baseu, base, db, rsr);
++
++	if ((hce & 1) == 0) {
++		no = "controller not enabled";
++	} else if ((hcs & (HCS_DP | HCS_UTRLRDY)) != (HCS_DP | HCS_UTRLRDY)) {
++		no = "no device present or transfer list not ready";
++	} else if ((rsr & 1) == 0) {
++		no = "transfer list not running";
++	} else if (ver < 0x200 || ver >= 0x400) {
++		no = "unsupported UFSHCI version";
++	} else if (CAP_NUTRS(cap) < SLOTS) {
++		no = "fewer than 32 slots";
++	} else if ((cap & CAP_64AS) == 0) {
++		no = "no 64-bit addressing";
++	} else if (is & IS_FATAL) {
++		no = "fatal interrupt status";
++	} else if (db != 0) {
++		no = "request in flight";
++	}
++	if (no != NULL) {
++		hc_say("ufs: native: standalone skipped: %s\n", no);
++		return false;
++	}
++
++	if (kmem_alloc_contig(kernel_map, &area_kern, area_size, PAGE_MASK, 0, 0,
++	    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		hc_say("ufs: native: standalone failed: no memory for UTRL/UCD area\n");
++		return false;
++	}
++	area_pa = kvtophys(area_kern);
++	FlushPoC_DcacheRegion(area_kern, area_size);
++	area = ml_io_map_unmappable((vm_offset_t)area_pa, area_size, VM_WIMG_WCOMB);
++
++	hc_st_take_back = 0;
++	hc_loader.hc_pa = hc_pa;
++	hc_loader.area_pa = area_pa;
++	hc_loader.area_size = area_size;
++	hc_loader.ucd_offset = 1024;
++	hc_loader.ucd_size = 1280;
++	hc_loader.slots = SLOTS;
++	hc_loader.uefi_lo = base;
++	hc_loader.uefi_hi = baseu;
++	hc_loader.take_back = &hc_st_take_back;
++	hc_loader.list_in = &hc_st_list_in;
++	hc_loader.switched_in = &hc_st_sw_in;
++	hc_loader.switched_out = &hc_st_sw_out;
++	hc_loader.cnr_at_switch = &hc_st_cnr;
++
++	if (!hc_init_slots_and_poller(area, slots)) {
++		return false;
++	}
++	hc_say("ufs: native: standalone usable (%u slots at pa %llx, %u KB/slot)\n", SLOTS, area_pa, hc_slot_buffer >> 10);
++	return true;
++}
++
+ /*
+  * What the controller looks like as UEFI left it, and whether this kernel may put a list of its
+  * own in (only == true: say so and do not use it).
+@@ -1675,51 +1812,9 @@ ufshc_probe(const struct ufshc_loader *loader, bool only)
+ 	area = ml_io_map_unmappable((vm_offset_t)(loader->area_pa & ~(uint64_t)PAGE_MASK),
+ 	    (vm_size_t)round_page((loader->area_pa & PAGE_MASK) + loader->area_size), VM_WIMG_WCOMB) +
+ 	    (vm_offset_t)(loader->area_pa & PAGE_MASK);
+-	hc_list_lo = (uint32_t)loader->area_pa;
+-	hc_list_hi = (uint32_t)(loader->area_pa >> 32);
+-	for (uint32_t i = 0; i < SLOTS; i++) {
+-		struct hc_slot *s = &hc_slots[i];
+-		struct hc_cmd c;
+-
+-		s->number = i;
+-		s->utrd = (volatile uint32_t *)(area + 32 * i);
+-		s->ucd = (volatile uint32_t *)(area + loader->ucd_offset + i * loader->ucd_size);
+-		s->ucd_pa = loader->area_pa + loader->ucd_offset + i * loader->ucd_size;
+-		if (i >= 1 && i <= slots) {
+-			vm_offset_t data = 0;
+-
+-			if (kmem_alloc_contig(kernel_map, &data, round_page(hc_slot_buffer), PAGE_MASK, 0, 0,
+-			    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+-				hc_say("ufs: native: not used: no memory for the slots' buffers\n");
+-				return false;
+-			}
+-			s->data = (uint8_t *)data;
+-			s->data_pa = kvtophys(data);
+-			FlushPoC_DcacheRegion(data, hc_slot_buffer);
+-		}
+-		hc_make_tur(&c, 0, (uint8_t)i);
+-		if (hc_place(s, &c, 0) != 0) {
+-			hc_say("ufs: native: not used: slot %u would not take its TEST UNIT READY\n", i);
+-			return false;
+-		}
+-	}
+-	/* boot-arg ufs_native_spin=US: how long a waiter looks at its slot before it sleeps, at most 5000 (default 40) */
+-	PE_parse_boot_argn("ufs_native_spin", &hc_spin_us, sizeof(hc_spin_us));
+-	if (hc_spin_us > 5000) {
+-		hc_spin_us = 5000;
+-	}
+-	{
+-		thread_t th;
+-
+-		if (kernel_thread_start(hc_poller, NULL, &th) != KERN_SUCCESS) {
+-			hc_say("ufs: native: not used: no poller thread\n");
+-			return false;
+-		}
+-		thread_deallocate(th);
++	if (!hc_init_slots_and_poller(area, slots)) {
++		return false;
+ 	}
+-	hc_nslots = slots;
+-	hc_free = (uint32_t)(((1ULL << (slots + 1)) - 1) & ~1ULL);       /* slots 1..n */
+-	hc_usable = true;
+ 	hc_say("ufs: native: usable: a list of %u slots at %llx (the loader's), reads in %u of them, %u KB each (the logical units reads may go to are set by board/ufs.c)%s\n",
+ 	    SLOTS, loader->area_pa, slots, hc_slot_buffer >> 10, hc_leave ? "; ufs_native_leave=1: the list is left in "
+ 	    "at the end, for the loader to take back" : "");
+diff --git a/bsd/dev/board/ufshc.h b/bsd/dev/board/ufshc.h
+index 3e0fe1a..06005b7 100644
+--- a/bsd/dev/board/ufshc.h
++++ b/bsd/dev/board/ufshc.h
+@@ -20,6 +20,7 @@ struct ufshc_loader {
+ };
+ 
+ bool ufshc_probe(const struct ufshc_loader *loader, bool only);
++bool ufshc_probe_standalone(uint64_t hc_pa);
+ bool ufshc_available(void);
+ void ufshc_set_luns(uint32_t mask);
+ int ufshc_switch_in(bool prove);
