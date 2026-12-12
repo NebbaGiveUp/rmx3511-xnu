@@ -73,10 +73,10 @@ index 3e45a22..c90221b 100644
  	hakios_display_quiesce();       /* the panel back on the firmware's framebuffer, the frame on it copied there (flipping) */
 diff --git a/bsd/dev/board/rmx3511_input.c b/bsd/dev/board/rmx3511_input.c
 new file mode 100644
-index 0000000..db4b17f
+index 0000000..c849e44
 --- /dev/null
 +++ b/bsd/dev/board/rmx3511_input.c
-@@ -0,0 +1,1048 @@
+@@ -0,0 +1,1039 @@
 +/*
 + * Realme C35 (RMX3511 / Unisoc T616 ums9230) hardware input driver:
 + *   1. Physical buttons (Power, Volume Up via PMIC sc2730 EIC on ADI;
@@ -971,20 +971,11 @@ index 0000000..db4b17f
 +	uint8_t pkt[NVT_POINT_BYTES + 1];
 +	uint32_t active_mask = 0;
 +
-+	/* Fast skip when INT pin (AP EIC async bank 2 bit 0) is idle HIGH and nothing down */
-+	if (nvt_logged_events > 0) {
-+		bool int_high = (rd(v_eic_async + EIC_ASYNC_OFF + EIC_ASYNC_DATA) & 1U) != 0U;
-+		bool any_down = false;
-+		for (uint32_t i = 0; i < NVT_MAX_FINGERS; i++) {
-+			if (nvt_fingers[i].down) {
-+				any_down = true;
-+				break;
-+			}
-+		}
-+		if (int_high && !any_down) {
-+			return;
-+		}
-+	}
++	/*
++	 * Poll NVT_EVENT_BUF_ADDR directly at 125 Hz (~65 us SPI transfer):
++	 * NT36672C drives INT as a brief edge pulse, so sampling EIC_ASYNC_DATA
++	 * every 8 ms misses touches that occur between polling ticks.
++	 */
 +
 +	memset(pkt, 0, sizeof(pkt));
 +	pkt[0] = (uint8_t)(NVT_EVENT_BUF_ADDR & 0x7fU);
