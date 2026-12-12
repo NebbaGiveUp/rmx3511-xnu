@@ -1,0 +1,238 @@
+diff --git a/osfmk/arm64/loader_return.c b/osfmk/arm64/loader_return.c
+index 3e45a22..0993a25 100644
+--- a/osfmk/arm64/loader_return.c
++++ b/osfmk/arm64/loader_return.c
+@@ -44,6 +44,7 @@ extern void gic_v3_irq_cpu_shutdown(void);
+ #endif
+ 
+ void loader_log_putc(char c);
++extern void rmx3511_pstore_putc(char c);
+ void loader_return(void);
+ extern void hakios_adreno_quiesce(void);
+ extern void hakios_adreno_stop(void);
+@@ -331,6 +332,7 @@ loader_log_line(const char *line)
+ static void
+ loader_log_put_locked(char c)
+ {
++	rmx3511_pstore_putc(c);
+ 	if (!loader_log_linear && !loader_keep_replaying) {
+ 		loader_keep_char(c);
+ 	}
+diff --git a/osfmk/arm64/rmx3511_pstore.c b/osfmk/arm64/rmx3511_pstore.c
+new file mode 100644
+index 0000000..b8d5d3d
+--- /dev/null
++++ b/osfmk/arm64/rmx3511_pstore.c
+@@ -0,0 +1,183 @@
++/*
++ * RMX3511 (Unisoc T616 / ums9230) persistent RAM console (ramoops / pstore).
++ *
++ * Writes XNU console, kprintf, loader_log, and panic characters to the Linux
++ * reserved-memory ramoops console zone at 0xfffb0000 (size 0x8000, ecc-size 0)
++ * so full XNU boot and crash logs can be read from Android /sys/fs/pstore/.
++ */
++
++#include <mach/mach_types.h>
++#include <machine/atomic.h>
++#include <kern/startup.h>
++#include <arm/machine_routines.h>
++#include <arm64/proc_reg.h>
++#include <pexpert/device_tree.h>
++#include <pexpert/pexpert.h>
++#include <string.h>
++
++#define RMX3511_RAMOOPS_CONSOLE_PA 0xfffb0000ULL
++#define RMX3511_RAMOOPS_CONSOLE_SZ 0x8000U
++#define PERSISTENT_RAM_SIG         0x43474244U /* "DBGC" */
++#define RAMOOPS_DATA_CAP           (RMX3511_RAMOOPS_CONSOLE_SZ - 12U)
++
++struct persistent_ram_buffer {
++	uint32_t sig;
++	uint32_t start;
++	uint32_t size;
++	uint8_t  data[RAMOOPS_DATA_CAP];
++};
++
++_Static_assert(sizeof(struct persistent_ram_buffer) == RMX3511_RAMOOPS_CONSOLE_SZ,
++    "persistent_ram_buffer must match 0x8000 ramoops console zone");
++
++void rmx3511_pstore_putc(char c);
++
++static volatile struct persistent_ram_buffer *pstore_prz;
++static bool     pstore_disabled;
++static uint32_t pstore_lock;
++static bool     pstore_lock_broken;
++
++static uint8_t  early_buf[RAMOOPS_DATA_CAP];
++static uint32_t early_start;
++static uint32_t early_size;
++
++static bool
++pstore_lock_take(void)
++{
++	uint32_t me = (uint32_t)(__builtin_arm_rsr64("MPIDR_EL1") & 0xffffffU) + 1U;
++	uint32_t tries = os_atomic_load(&pstore_lock_broken, relaxed) ? 1U : 10000000U;
++
++	if (os_atomic_load(&pstore_lock, relaxed) == me) {
++		return false;
++	}
++	for (uint32_t i = 0; i < tries; i++) {
++		if (os_atomic_cmpxchg(&pstore_lock, 0U, me, acquire)) {
++			return true;
++		}
++	}
++	os_atomic_xchg(&pstore_lock_broken, true, relaxed);
++	return false;
++}
++
++static inline void
++pstore_prz_write_locked(volatile struct persistent_ram_buffer *prz, char c)
++{
++	uint32_t old_start = prz->start;
++	uint32_t old_size = prz->size;
++	uint32_t next_start;
++
++	if (old_start >= RAMOOPS_DATA_CAP) {
++		old_start = 0U;
++	}
++	prz->data[old_start] = (uint8_t)c;
++	__asm__ volatile("dmb ishst" ::: "memory");
++
++	next_start = old_start + 1U;
++	if (next_start >= RAMOOPS_DATA_CAP) {
++		next_start = 0U;
++	}
++	if (old_size < RAMOOPS_DATA_CAP) {
++		prz->size = old_size + 1U;
++	}
++	prz->start = next_start;
++	__asm__ volatile("dsb st" ::: "memory");
++}
++
++static inline void
++pstore_early_write_locked(char c)
++{
++	early_buf[early_start] = (uint8_t)c;
++	if (++early_start >= RAMOOPS_DATA_CAP) {
++		early_start = 0U;
++	}
++	if (early_size < RAMOOPS_DATA_CAP) {
++		early_size++;
++	}
++}
++
++void
++rmx3511_pstore_putc(char c)
++{
++	uint64_t daif;
++	bool locked;
++
++	if (pstore_disabled || c == '\r' || c == '\0') {
++		return;
++	}
++
++	daif = __builtin_arm_rsr64("DAIF");
++	__builtin_arm_wsr("DAIFSet", DAIFSC_IRQF | DAIFSC_FIQF);
++	locked = pstore_lock_take();
++
++	if (pstore_prz != NULL) {
++		pstore_prz_write_locked(pstore_prz, c);
++	} else {
++		pstore_early_write_locked(c);
++	}
++
++	if (locked) {
++		os_atomic_store(&pstore_lock, 0U, release);
++	}
++	__builtin_arm_wsr64("DAIF", daif);
++}
++
++__startup_func
++static void
++rmx3511_pstore_init(void)
++{
++	DTEntry entry = NULL;
++	const void *prop = NULL;
++	unsigned int prop_len = 0;
++	vm_offset_t va;
++	volatile struct persistent_ram_buffer *prz;
++	uint64_t daif;
++	bool locked;
++
++	if (SecureDTFindEntry("name", "product", &entry) != kSuccess ||
++	    SecureDTGetProperty(entry, "product-name", &prop, &prop_len) != kSuccess ||
++	    prop_len < 7 || memcmp(prop, "RMX3511", 7) != 0) {
++		pstore_disabled = true;
++		return;
++	}
++
++	va = ml_io_map_wcomb(RMX3511_RAMOOPS_CONSOLE_PA, RMX3511_RAMOOPS_CONSOLE_SZ);
++	if (va == 0) {
++		pstore_disabled = true;
++		return;
++	}
++
++	prz = (volatile struct persistent_ram_buffer *)va;
++
++	daif = __builtin_arm_rsr64("DAIF");
++	__builtin_arm_wsr("DAIFSet", DAIFSC_IRQF | DAIFSC_FIQF);
++	locked = pstore_lock_take();
++
++	prz->sig = 0U;
++	prz->start = 0U;
++	prz->size = 0U;
++	__asm__ volatile("dmb ishst" ::: "memory");
++	prz->sig = PERSISTENT_RAM_SIG;
++	__asm__ volatile("dsb st" ::: "memory");
++
++	if (early_size == RAMOOPS_DATA_CAP) {
++		for (uint32_t i = early_start; i < RAMOOPS_DATA_CAP; i++) {
++			pstore_prz_write_locked(prz, (char)early_buf[i]);
++		}
++		for (uint32_t i = 0; i < early_start; i++) {
++			pstore_prz_write_locked(prz, (char)early_buf[i]);
++		}
++	} else {
++		for (uint32_t i = 0; i < early_size; i++) {
++			pstore_prz_write_locked(prz, (char)early_buf[i]);
++		}
++	}
++
++	pstore_prz = prz;
++	__asm__ volatile("dsb sy" ::: "memory");
++
++	if (locked) {
++		os_atomic_store(&pstore_lock, 0U, release);
++	}
++	__builtin_arm_wsr64("DAIF", daif);
++}
++STARTUP(KMEM, STARTUP_RANK_LAST, rmx3511_pstore_init);
+diff --git a/osfmk/conf/files.arm64 b/osfmk/conf/files.arm64
+index 9aeffd5..1b81a54 100644
+--- a/osfmk/conf/files.arm64
++++ b/osfmk/conf/files.arm64
+@@ -126,6 +126,7 @@ osfmk/arm/counter.c	standard
+ osfmk/arm64/kernelsupport.c	standard
+ osfmk/arm64/generic_arm64_support.c	optional nos_arm_asm
+ osfmk/arm64/loader_return.c	optional nos_arm_asm
++osfmk/arm64/rmx3511_pstore.c	standard
+ osfmk/arm64/user_exception_trace.c	standard
+ osfmk/arm64/gic_v3_irq.c	optional nos_arm_asm
+ osfmk/arm64/psci_smp.c	optional nos_arm_asm
+diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
+index 62dee7e..bd6d8bb 100644
+--- a/osfmk/console/video_console.c
++++ b/osfmk/console/video_console.c
+@@ -1230,6 +1230,12 @@ gc_update_color(int color, boolean_t fore)
+ void
+ vcputc_options(char c, __unused bool poll)
+ {
++#if defined(__arm64__)
++	if (c != '\r') {
++		extern void rmx3511_pstore_putc(char);
++		rmx3511_pstore_putc(c);
++	}
++#endif
+ 	if (gc_initialized && gc_enabled) {
+ 		VCPUTC_LOCK_LOCK();
+ 		if (gc_enabled) {
