@@ -33,6 +33,40 @@ extern const uint8_t ramdisk_size[];
 #define FB_HEIGHT          2408U
 #define FB_STRIDE          (FB_WIDTH * 4U)
 
+#define AON_APB_BASE       0x64000000ULL
+#define AON_APB_EB0        (AON_APB_BASE + 0x0008ULL)
+#define AON_APB_EB1        (AON_APB_BASE + 0x0018ULL)
+#define AON_AP_WDG_EB      (1U << 29)
+#define AON_AP_WDG_RTC_EB  (1U << 7)
+
+#define AP_WDG_BASE        0x644E0000ULL
+
+#define ADI_BASE           0x64200000ULL
+#define ADI_SLAVE_PBASE    (ADI_BASE + 0x20000ULL)
+#define ADI_RD_CMD         (ADI_BASE + 0x28ULL)
+#define ADI_RD_DATA        (ADI_BASE + 0x2CULL)
+#define ADI_ARM_FIFO_STS   (ADI_BASE + 0x30ULL)
+#define ADI_RD_CMD_BUSY    (1U << 31)
+#define ADI_FIFO_EMPTY     (1U << 10)
+#define ADI_FIFO_FULL      (1U << 11)
+#define ADI_POLL_LIMIT     100000U
+
+#define PMIC_WDT_BASE      (ADI_SLAVE_PBASE + 0x0040ULL)
+#define SC2730_MODULE_EN   (ADI_SLAVE_PBASE + 0x1808ULL)
+#define SC2730_CLK_EN      (ADI_SLAVE_PBASE + 0x1810ULL)
+#define SC2730_WDG_EN_BIT  (1U << 2)
+
+#define WDG_CTRL           0x08ULL
+#define WDG_INT_CLR        0x0CULL
+#define WDG_INT_RAW        0x10ULL
+#define WDG_CNT_LOW        0x18ULL
+#define WDG_CNT_HIGH       0x1CULL
+#define WDG_LOCK           0x20ULL
+#define WDG_UNLOCK_KEY     0xE551U
+#define WDG_INT_EN_BIT     (1U << 0)
+#define WDG_CNT_EN_BIT     (1U << 1)
+#define WDG_RST_EN_BIT     (1U << 3)
+
 #define MH_MAGIC_64        0xFEEDFACFU
 #define LC_UNIXTHREAD      0x5U
 #define LC_SEGMENT_64      0x19U
@@ -163,6 +197,134 @@ static void print_hex(const char *label, uint64_t val)
 char buf[19];
 hex64(val, buf);
 printk(KERN_INFO, "[xnu] %s = %s\n", label, buf);
+}
+
+static inline uint32_t mmio_read32(uint64_t addr)
+{
+	uint32_t v = *(volatile uint32_t *)(uintptr_t)addr;
+	__asm__ volatile("dsb sy" ::: "memory");
+	return v;
+}
+
+static inline void mmio_write32(uint64_t addr, uint32_t val)
+{
+	*(volatile uint32_t *)(uintptr_t)addr = val;
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+
+static int adi_wait_fifo_empty(void)
+{
+	for (uint32_t i = 0; i < ADI_POLL_LIMIT; i++) {
+		if (mmio_read32(ADI_ARM_FIFO_STS) & ADI_FIFO_EMPTY)
+			return 0;
+	}
+	return -1;
+}
+
+static int adi_read16(uint64_t reg_paddr, uint16_t *out)
+{
+	if (adi_wait_fifo_empty() != 0)
+		return -1;
+
+	mmio_write32(ADI_RD_CMD, (uint32_t)reg_paddr);
+
+	uint32_t v = 0;
+	int busy = 1;
+	for (uint32_t i = 0; i < ADI_POLL_LIMIT; i++) {
+		v = mmio_read32(ADI_RD_DATA);
+		if (!(v & ADI_RD_CMD_BUSY)) {
+			busy = 0;
+			break;
+		}
+	}
+	if (busy)
+		return -2;
+
+	uint32_t got_addr = (v >> 16) & 0x7FFFU;
+	uint32_t exp_addr = (uint32_t)((reg_paddr & 0x1FFFFULL) >> 2);
+	if (got_addr != exp_addr) {
+		print_hex("adi_rd_mism  ", v);
+		return -3;
+	}
+
+	*out = (uint16_t)(v & 0xFFFFU);
+	return 0;
+}
+
+static int adi_write16(uint64_t reg_paddr, uint16_t val)
+{
+	if (adi_wait_fifo_empty() != 0)
+		return -1;
+
+	int full = 1;
+	for (uint32_t i = 0; i < ADI_POLL_LIMIT; i++) {
+		if (!(mmio_read32(ADI_ARM_FIFO_STS) & ADI_FIFO_FULL)) {
+			full = 0;
+			break;
+		}
+	}
+	if (full)
+		return -2;
+
+	mmio_write32(reg_paddr, (uint32_t)val);
+
+	if (adi_wait_fifo_empty() != 0)
+		return -3;
+
+	return 0;
+}
+
+static void stop_watchdogs(void)
+{
+	uint16_t mod_en = 0, clk_en = 0;
+	int rc = adi_read16(SC2730_MODULE_EN, &mod_en);
+	if (rc != 0) {
+		print_hex("pmic_mod_err ", (uint64_t)(int64_t)rc);
+	} else {
+		print_hex("pmic_mod_en  ", mod_en);
+		if (adi_read16(SC2730_CLK_EN, &clk_en) == 0)
+			print_hex("pmic_clk_en  ", clk_en);
+
+		if (mod_en & SC2730_WDG_EN_BIT) {
+			uint16_t ctrl = 0, raw = 0, cnt_lo = 0, cnt_hi = 0;
+			(void)adi_read16(PMIC_WDT_BASE + WDG_CTRL, &ctrl);
+			(void)adi_read16(PMIC_WDT_BASE + WDG_INT_RAW, &raw);
+			(void)adi_read16(PMIC_WDT_BASE + WDG_CNT_LOW, &cnt_lo);
+			(void)adi_read16(PMIC_WDT_BASE + WDG_CNT_HIGH, &cnt_hi);
+			print_hex("pmic_wdg_pre ", ((uint64_t)ctrl << 32) | ((uint64_t)cnt_hi << 16) | cnt_lo);
+			print_hex("pmic_wdg_raw ", raw);
+
+			uint16_t new_ctrl = (uint16_t)(ctrl & ~(WDG_INT_EN_BIT | WDG_CNT_EN_BIT | WDG_RST_EN_BIT));
+			(void)adi_write16(PMIC_WDT_BASE + WDG_LOCK, WDG_UNLOCK_KEY);
+			(void)adi_write16(PMIC_WDT_BASE + WDG_CTRL, new_ctrl);
+			(void)adi_write16(PMIC_WDT_BASE + WDG_INT_CLR, (uint16_t)(WDG_INT_EN_BIT | WDG_RST_EN_BIT));
+			(void)adi_write16(PMIC_WDT_BASE + WDG_LOCK, 0U);
+
+			uint16_t post_ctrl = 0, post_lo = 0;
+			(void)adi_read16(PMIC_WDT_BASE + WDG_CTRL, &post_ctrl);
+			(void)adi_read16(PMIC_WDT_BASE + WDG_CNT_LOW, &post_lo);
+			print_hex("pmic_wdg_post", ((uint64_t)post_ctrl << 16) | post_lo);
+		}
+	}
+
+	uint32_t eb0 = mmio_read32(AON_APB_EB0);
+	uint32_t eb1 = mmio_read32(AON_APB_EB1);
+	print_hex("aon_eb0      ", eb0);
+	print_hex("aon_eb1      ", eb1);
+
+	if (eb0 & AON_AP_WDG_EB) {
+		uint32_t ctrl = mmio_read32(AP_WDG_BASE + WDG_CTRL);
+		uint32_t cnt_lo = mmio_read32(AP_WDG_BASE + WDG_CNT_LOW);
+		print_hex("ap_wdg_pre   ", ((uint64_t)ctrl << 32) | cnt_lo);
+
+		mmio_write32(AP_WDG_BASE + WDG_LOCK, WDG_UNLOCK_KEY);
+		mmio_write32(AP_WDG_BASE + WDG_CTRL, ctrl & ~(WDG_INT_EN_BIT | WDG_CNT_EN_BIT | WDG_RST_EN_BIT));
+		mmio_write32(AP_WDG_BASE + WDG_INT_CLR, WDG_INT_EN_BIT | WDG_RST_EN_BIT);
+		mmio_write32(AP_WDG_BASE + WDG_LOCK, 0U);
+
+		uint32_t post_ctrl = mmio_read32(AP_WDG_BASE + WDG_CTRL);
+		print_hex("ap_wdg_post  ", post_ctrl);
+	}
 }
 
 static void fill_bar(uint32_t argb, uint32_t rows)
@@ -409,6 +571,7 @@ static int rmx3511_late_init(void)
 {
 fill_banner(0xff00ffffU);
 printk(KERN_INFO, "\n\n=== RMX3511 XNU STAGE 3 LOADER ===\n");
+stop_watchdogs();
 
 uint64_t ksize = (uint64_t)(dtb - kernel);
 const struct mach_header_64 *mh = (const struct mach_header_64 *)kernel;
