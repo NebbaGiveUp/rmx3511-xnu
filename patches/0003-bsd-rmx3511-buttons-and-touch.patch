@@ -1,0 +1,1127 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index ccf3248..54e3754 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -124,6 +124,7 @@ bsd/dev/board/fts.c	standard
+ bsd/dev/board/ft5x06.c	standard
+ bsd/dev/board/cputop.c	standard
+ bsd/dev/board/buttons.c	standard
++bsd/dev/board/rmx3511_input.c	standard
+ bsd/dev/board/rtc.c	standard
+ bsd/dev/board/battery.c	standard
+ bsd/dev/board/ufs.c	standard
+diff --git a/bsd/dev/board/drivers.c b/bsd/dev/board/drivers.c
+index 742dbe4..d4fc01f 100644
+--- a/bsd/dev/board/drivers.c
++++ b/bsd/dev/board/drivers.c
+@@ -97,6 +97,7 @@ hakios_drivers_init(void)
+ 	if (CONFIG_QCOM_BUTTONS) {
+ 		hakios_buttons_init();  /* boot-arg buttons=1: the power and volume keys */
+ 	}
++	hakios_rmx3511_input_init();
+ 	if (CONFIG_QCOM_RTC) {
+ 		hakios_rtc_init();  /* the PMIC's clock, read once for process 1: hw.rtc_seconds (rtc=0: not read) */
+ 	}
+diff --git a/bsd/sys/board/input.h b/bsd/sys/board/input.h
+index 3243bcb..5d0c1d7 100644
+--- a/bsd/sys/board/input.h
++++ b/bsd/sys/board/input.h
+@@ -71,6 +71,8 @@ void hakios_ft5x06_quiesce(void);       /* its polling stopped, the chip powered
+ void hakios_goodix_init(void);         /* boot-arg touchscreen=1: the phone's Goodix or FocalTech touch screen */
+ void hakios_goodix_quiesce(void);      /* its polling stopped, the chip powered down: at the run's end and on a panic's way out */
+ void hakios_buttons_init(void);        /* boot-arg buttons=1: the phone's power and volume keys */
++void hakios_rmx3511_input_init(void);  /* RMX3511: buttons + NT36672C SPI3 touch */
++void hakios_rmx3511_input_quiesce(void);
+ void hakios_ufs_init(void);           /* ufs=2 to xnuloader: the phone's storage, read only, through the loader (ufs_shared_pa=) */
+ void hakios_ufs_report(const char *when); /* where reading the storage has spent its time so far */
+ bool hakios_ufs_dev(dev_t dev);           /* one of the storage's devices */
+diff --git a/osfmk/arm64/loader_return.c b/osfmk/arm64/loader_return.c
+index 3e45a22..c90221b 100644
+--- a/osfmk/arm64/loader_return.c
++++ b/osfmk/arm64/loader_return.c
+@@ -44,6 +44,7 @@ extern void gic_v3_irq_cpu_shutdown(void);
+ #endif
+ 
+ void loader_log_putc(char c);
++extern void rmx3511_pstore_putc(char c);
+ void loader_return(void);
+ extern void hakios_adreno_quiesce(void);
+ extern void hakios_adreno_stop(void);
+@@ -60,6 +61,7 @@ extern void hakios_imu_quiesce(void);
+ extern void hakios_goodix_quiesce(void);
+ extern void hakios_fts_quiesce(void);
+ extern void hakios_ft5x06_quiesce(void);
++extern void hakios_rmx3511_input_quiesce(void);
+ extern void hakios_torch_quiesce(void);
+ extern void hakios_bt_wcn6750_quiesce(void);
+ extern void hakios_backlight_quiesce(void);
+@@ -331,6 +333,7 @@ loader_log_line(const char *line)
+ static void
+ loader_log_put_locked(char c)
+ {
++	rmx3511_pstore_putc(c);
+ 	if (!loader_log_linear && !loader_keep_replaying) {
+ 		loader_keep_char(c);
+ 	}
+@@ -627,6 +630,7 @@ loader_return(void)
+ 	hakios_goodix_quiesce();       /* the Goodix touch controller's polling stopped, the chip powered down, if it was powered up */
+ 	hakios_fts_quiesce();          /* the FocalTech touch controller's polling stopped and the chip powered off, likewise */
+ 	hakios_ft5x06_quiesce();       /* ... and the one on I2C, its bus's pins given back as they were found */
++	hakios_rmx3511_input_quiesce();
+ 	hakios_torch_quiesce();        /* the flashlight off, if it was lit */
+ 	hakios_backlight_quiesce();     /* the panel's light back where the loader expects it */
+ 	hakios_display_quiesce();       /* the panel back on the firmware's framebuffer, the frame on it copied there (flipping) */
+diff --git a/bsd/dev/board/rmx3511_input.c b/bsd/dev/board/rmx3511_input.c
+new file mode 100644
+index 0000000..db4b17f
+--- /dev/null
++++ b/bsd/dev/board/rmx3511_input.c
+@@ -0,0 +1,1048 @@
++/*
++ * Realme C35 (RMX3511 / Unisoc T616 ums9230) hardware input driver:
++ *   1. Physical buttons (Power, Volume Up via PMIC sc2730 EIC on ADI;
++ *      Volume Down via AP GPIO bank 7) -> /dev/hakios-touch
++ *   2. Novatek NT36672C touchscreen on SPI3 (0x20150000) -> /dev/hakios-touch
++ *
++ * Strictly gated at runtime on /chosen/darwin-board == "rmx3511" so other
++ * boards remain untouched. Zero interrupt handlers: one 8 ms polling thread
++ * handles both 62.5 Hz button debounce and 125 Hz touch acquisition, with clean
++ * shutdown in hakios_rmx3511_input_quiesce().
++ */
++
++#include <kern/clock.h>
++#include <kern/kalloc.h>
++#include <kern/thread.h>
++#include <libkern/libkern.h>
++#include <mach/mach_types.h>
++#include <machine/machine_routines.h>
++#include <pexpert/device_tree.h>
++#include <pexpert/pexpert.h>
++#include <sys/board/input.h>
++#include <sys/fcntl.h>
++#include <sys/namei.h>
++#include <sys/systm.h>
++#include <sys/uio.h>
++#include <sys/vnode.h>
++
++#include "kernel.h"
++#include "log.h"
++
++static bool rmx_leaving;
++static bool rmx_busy;
++static bool rmx_started;
++
++HAKIOS_DEFINE_SAY(!__atomic_load_n(&rmx_leaving, __ATOMIC_SEQ_CST) && ml_get_interrupts_enabled())
++
++#define HAKIOS_MMIO_SYNC
++#include "mmio.h"
++#include "time.h"
++
++static inline void
++wr8(vm_offset_t address, uint8_t value)
++{
++	*(volatile uint8_t *)address = value;
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++static inline uint8_t
++rd8(vm_offset_t address)
++{
++	return *(volatile uint8_t *)address;
++}
++
++static void
++rmx_wait_ms(uint32_t ms)
++{
++	hakios_wait_ms(ms, __atomic_load_n(&rmx_leaving, __ATOMIC_SEQ_CST));
++}
++
++/* ---- Register definitions (verified from ums9230 DTS and Linux drivers) ---- */
++
++#define BIT32(n)                (1U << (n))
++
++/* AP GPIO (0x641B0000, stride 0x80 per 16-pin bank) */
++#define AP_GPIO_PA              0x641B0000ULL
++#define AP_GPIO_SIZE            0x10000U
++#define GPIO_BANK_OFF(pin)      (((uint32_t)(pin) >> 4) * 0x80U)
++#define GPIO_BIT(pin)           (1U << ((uint32_t)(pin) & 15U))
++#define GPIO_DATA               0x00U
++#define GPIO_DMSK               0x04U
++#define GPIO_DIR                0x08U
++#define GPIO_INEN               0x28U
++
++#define PIN_VOLDOWN_0           0x7cU   /* 124: bank 7 bit 12, active LOW */
++#define PIN_VOLDOWN_1           0x7dU   /* 125: bank 7 bit 13, active LOW */
++#define PIN_TOUCH_RST           0x92U   /* 146: bank 9 bit 2, active LOW reset */
++
++/* ADI master + SC2730 PMIC EIC */
++#define ADI_PA                  0x64200000ULL
++#define ADI_SIZE                0x1000U
++#define ADI_RD_CMD              0x28U
++#define ADI_RD_DATA             0x2CU
++#define ADI_ARM_FIFO_STS        0x30U
++#define ADI_RD_BUSY             BIT32(31)
++#define ADI_FIFO_EMPTY          BIT32(10)
++#define ADI_FIFO_FULL           BIT32(11)
++
++#define ADI_SLAVE_PA            0x64220000ULL
++#define ADI_SLAVE_SIZE          0x2000U
++#define SC2730_MODULE_EN_OFF    0x1808U
++#define PMIC_EIC_DATA_OFF       0x0280U
++#define PMIC_EIC_DMSK_OFF       0x0284U
++#define PMIC_EIC_PWR_BIT        BIT32(1) /* active LOW */
++#define PMIC_EIC_VOLUP_BIT      BIT32(4) /* active HIGH */
++
++/* AP EIC async (touch INT pin 0x10 = 16 -> bank 2 = 0x641200a0, bit 0) */
++#define EIC_ASYNC_PAGE_PA       0x64120000ULL
++#define EIC_ASYNC_OFF           0x00a0U
++#define EIC_ASYNC_DATA          0x1cU
++
++/* AP APB / CLK / SPI3 (spi@20150000) */
++#define AP_APB_PA               0x20000000ULL
++#define AP_APB_SIZE             0x2000U
++#define AP_APB_SET_OFF          0x1000U
++#define AP_APB_SPI3_EB          BIT32(8)
++#define AP_APB_SPI3_LFIN_EB     BIT32(21)
++
++#define AP_CLK_PA               0x20010000ULL
++#define AP_CLK_SIZE             0x1000U
++#define AP_CLK_SPI3_OFF         0x58U
++#define AP_CLK_SRC_192M         0x3U
++
++#define SPI3_PA                 0x20150000ULL
++#define SPI3_SIZE               0x1000U
++#define SPI_TXD                 0x00U
++#define SPI_CLKD                0x04U
++#define SPI_CTL0                0x08U
++#define SPI_CTL1                0x0cU
++#define SPI_CTL2                0x10U
++#define SPI_CTL3                0x14U
++#define SPI_CTL5                0x1cU
++#define SPI_INT_EN              0x20U
++#define SPI_INT_CLR             0x24U
++#define SPI_INT_RAW             0x28U
++#define SPI_STS2                0x34U
++#define SPI_CTL6                0x40U
++#define SPI_FIFO_RST            0x48U
++#define SPI_CTL7                0x4cU
++#define SPI_CTL8                0x54U
++#define SPI_CTL9                0x58U
++#define SPI_CTL10               0x5cU
++#define SPI_CTL11               0x60U
++
++#define SPI_CHNL_LEN_SHIFT      2U
++#define SPI_CHNL_LEN_MASK       (0x1fU << SPI_CHNL_LEN_SHIFT)
++#define SPI_CSN_MASK            (0xfU << 8)
++#define SPI_CS0_BIT             BIT32(8)
++#define SPI_NG_TX               BIT32(1)
++#define SPI_RX_MODE             BIT32(12)
++#define SPI_TX_MODE             BIT32(13)
++#define SPI_RTX_MD_MASK         (0x3U << 12)
++#define SPI_DO_STAY_MASK        (0x3U << 14)
++#define SPI_TX_END_IRQ          BIT32(8)
++#define SPI_RX_END_IRQ          BIT32(9)
++#define SPI_TX_BUSY             BIT32(8)
++#define SPI_ALL_INT_CLR         0x33fU
++#define SPI_FIFO_BURST          32U
++
++/* Novatek NT36672C constants (from nt36xxx.h / nt36xxx_mem_map.h / live_c35.dts) */
++#define NVT_CHIP_VER_TRIM_ADDR  0x3F004U
++#define NVT_CHIP_VER_OLD_ADDR   0x1F64EU
++#define NVT_ENG_RST_ADDR        0x7FFF80U
++#define NVT_SWRST_N8_ADDR       0x3F0FEU
++#define NVT_HOST_CMD_OFF        0x50U
++#define NVT_HANDSHAKE_OFF       0x51U
++#define NVT_RESET_COMPLETE_OFF  0x60U
++#define NVT_FWINFO_OFF          0x78U
++#define NVT_RESET_STATE_INIT    0xA0U
++
++/* NT36675_memory_map (used for ID {0x0C, *, *, 0x72, 0x66, 0x03}) */
++#define NVT_EVENT_BUF_ADDR      0x22D00U
++#define NVT_BOOT_RDY_ADDR       0x3F10DU
++#define NVT_ILM_LENGTH_ADDR     0x3F118U
++#define NVT_DLM_LENGTH_ADDR     0x3F130U
++#define NVT_ILM_DES_ADDR        0x3F128U
++#define NVT_DLM_DES_ADDR        0x3F12CU
++#define NVT_G_ILM_CSUM_ADDR     0x3F100U
++#define NVT_G_DLM_CSUM_ADDR     0x3F104U
++#define NVT_R_ILM_CSUM_ADDR     0x3F120U
++#define NVT_BLD_CRC_EN_ADDR     0x3F30EU
++
++#define NVT_SCREEN_W            1080U
++#define NVT_SCREEN_H            2408U
++#define NVT_MAX_FINGERS         10U
++#define NVT_POINT_BYTES         64U
++#define NVT_SRAM_XFER_LEN       4096U
++#define NVT_FW_MAX_BYTES        (512U * 1024U)
++#define NVT_MAX_PARTITIONS      16U
++
++/* ---- Mapped blocks ---- */
++static vm_offset_t v_gpio, v_adi, v_adi_slave, v_eic_async;
++static vm_offset_t v_apb, v_clk, v_spi3;
++
++static bool btn_enabled;
++static bool touch_enabled;
++static bool touch_ready;
++
++static bool
++map_block(vm_offset_t *out, uint64_t pa, vm_size_t sz, const char *name)
++{
++	vm_offset_t va = ml_io_map((vm_offset_t)pa, sz);
++
++	if (va == 0) {
++		say("rmx3511-input: ml_io_map failed for %s (0x%llx)\n", name, pa);
++		return false;
++	}
++	*out = va;
++	return true;
++}
++
++static bool
++rmx3511_board_active(void)
++{
++	DTEntry entry = NULL;
++	const void *prop = NULL;
++	unsigned int len = 0;
++
++	if (SecureDTLookupEntry(NULL, "/chosen", &entry) != kSuccess) {
++		return false;
++	}
++	if (SecureDTGetProperty(entry, "darwin-board", &prop, &len) != kSuccess) {
++		return false;
++	}
++	return len >= 7 && memcmp(prop, "rmx3511", 7) == 0;
++}
++
++/* ---- ADI (sc2730 PMIC) helpers ---- */
++
++static int
++adi_wait_fifo_empty(void)
++{
++	for (uint32_t i = 0; i < 50000U; i++) {
++		if (rd(v_adi + ADI_ARM_FIFO_STS) & ADI_FIFO_EMPTY) {
++			return 0;
++		}
++		spin_us(1);
++	}
++	return -1;
++}
++
++static int
++adi_wait_fifo_not_full(void)
++{
++	for (uint32_t i = 0; i < 50000U; i++) {
++		if (!(rd(v_adi + ADI_ARM_FIFO_STS) & ADI_FIFO_FULL)) {
++			return 0;
++		}
++		spin_us(1);
++	}
++	return -1;
++}
++
++static int
++adi_read16(uint32_t reg_off, uint16_t *out)
++{
++	uint32_t paddr = (uint32_t)(ADI_SLAVE_PA + reg_off);
++	uint32_t expect_tag = (paddr & 0x1ffffU) >> 2;
++
++	if (adi_wait_fifo_empty() != 0) {
++		return -1;
++	}
++	wr(v_adi + ADI_RD_CMD, paddr);
++	for (uint32_t i = 0; i < 50000U; i++) {
++		uint32_t val = rd(v_adi + ADI_RD_DATA);
++		if (!(val & ADI_RD_BUSY) && (((val >> 16) & 0x7fffU) == expect_tag)) {
++			*out = (uint16_t)(val & 0xffffU);
++			return 0;
++		}
++		spin_us(1);
++	}
++	return -2;
++}
++
++static int
++adi_write16(uint32_t reg_off, uint16_t val)
++{
++	if (adi_wait_fifo_not_full() != 0) {
++		return -1;
++	}
++	wr(v_adi_slave + reg_off, (uint32_t)val);
++	return adi_wait_fifo_empty();
++}
++
++/* ---- AP GPIO helpers ---- */
++
++static void
++gpio_config_input(uint32_t pin)
++{
++	vm_offset_t bank = v_gpio + GPIO_BANK_OFF(pin);
++	uint32_t bit = GPIO_BIT(pin);
++
++	wr(bank + GPIO_DMSK, rd(bank + GPIO_DMSK) | bit);
++	wr(bank + GPIO_DIR, rd(bank + GPIO_DIR) & ~bit);
++	wr(bank + GPIO_INEN, rd(bank + GPIO_INEN) | bit);
++}
++
++static void
++gpio_config_output(uint32_t pin, bool high)
++{
++	vm_offset_t bank = v_gpio + GPIO_BANK_OFF(pin);
++	uint32_t bit = GPIO_BIT(pin);
++	uint32_t data = rd(bank + GPIO_DATA);
++
++	wr(bank + GPIO_DMSK, rd(bank + GPIO_DMSK) | bit);
++	wr(bank + GPIO_DATA, high ? (data | bit) : (data & ~bit));
++	wr(bank + GPIO_DIR, rd(bank + GPIO_DIR) | bit);
++}
++
++static void
++gpio_set_level(uint32_t pin, bool high)
++{
++	vm_offset_t bank = v_gpio + GPIO_BANK_OFF(pin);
++	uint32_t bit = GPIO_BIT(pin);
++	uint32_t data = rd(bank + GPIO_DATA);
++
++	wr(bank + GPIO_DATA, high ? (data | bit) : (data & ~bit));
++}
++
++/* ---- Physical Buttons (Power, Vol+, Vol-) ---- */
++
++struct rmx_button {
++	uint32_t    code;
++	const char *name;
++	bool        reported;
++	bool        candidate;
++	uint8_t     streak;
++	bool        seen_released;
++};
++
++static struct rmx_button rmx_buttons[] = {
++	{ HAKIOS_BUTTON_LOCK,        "power", false, false, 0, false },
++	{ HAKIOS_BUTTON_VOLUME_UP,   "vol+",  false, false, 0, false },
++	{ HAKIOS_BUTTON_VOLUME_DOWN, "vol-",  false, false, 0, false },
++};
++
++static bool
++btn_probe_init(void)
++{
++	uint16_t mod_en = 0, dmsk = 0, eic_data = 0;
++	uint32_t gpio7;
++
++	gpio_config_input(PIN_VOLDOWN_0);
++	gpio_config_input(PIN_VOLDOWN_1);
++
++	if (adi_read16(SC2730_MODULE_EN_OFF, &mod_en) != 0 ||
++	    adi_read16(PMIC_EIC_DMSK_OFF, &dmsk) != 0) {
++		say("rmx3511-btn: ADI probe failed\n");
++		return false;
++	}
++	if ((dmsk & (PMIC_EIC_PWR_BIT | PMIC_EIC_VOLUP_BIT)) !=
++	    (PMIC_EIC_PWR_BIT | PMIC_EIC_VOLUP_BIT)) {
++		(void)adi_write16(PMIC_EIC_DMSK_OFF,
++		    (uint16_t)(dmsk | PMIC_EIC_PWR_BIT | PMIC_EIC_VOLUP_BIT));
++	}
++	(void)adi_read16(PMIC_EIC_DATA_OFF, &eic_data);
++	gpio7 = rd(v_gpio + GPIO_BANK_OFF(PIN_VOLDOWN_0) + GPIO_DATA);
++
++	say("rmx3511-btn: init pmic_mod=0x%04x eic_dmsk=0x%04x eic_data=0x%04x gpio7=0x%04x "
++	    "(pwr=%d vol+=%d vol-=%d)\n",
++	    mod_en, dmsk, eic_data, gpio7 & 0xffffU,
++	    !(eic_data & PMIC_EIC_PWR_BIT),
++	    !!(eic_data & PMIC_EIC_VOLUP_BIT),
++	    !((gpio7 & GPIO_BIT(PIN_VOLDOWN_0)) && (gpio7 & GPIO_BIT(PIN_VOLDOWN_1))));
++	return true;
++}
++
++static void
++btn_poll_step(void)
++{
++	uint16_t eic_data = 0;
++	uint32_t gpio7 = rd(v_gpio + GPIO_BANK_OFF(PIN_VOLDOWN_0) + GPIO_DATA);
++	bool raw[3];
++
++	if (adi_read16(PMIC_EIC_DATA_OFF, &eic_data) != 0) {
++		return;
++	}
++	raw[0] = !(eic_data & PMIC_EIC_PWR_BIT);
++	raw[1] = !!(eic_data & PMIC_EIC_VOLUP_BIT);
++	raw[2] = !(gpio7 & GPIO_BIT(PIN_VOLDOWN_0)) || !(gpio7 & GPIO_BIT(PIN_VOLDOWN_1));
++
++	for (size_t i = 0; i < sizeof(rmx_buttons) / sizeof(rmx_buttons[0]); i++) {
++		struct rmx_button *b = &rmx_buttons[i];
++		bool pressed = raw[i];
++
++		if (!pressed) {
++			b->seen_released = true;
++		}
++		if (!b->seen_released) {
++			continue;
++		}
++		if (pressed == b->candidate) {
++			if (b->streak < 255) {
++				b->streak++;
++			}
++		} else {
++			b->candidate = pressed;
++			b->streak = 1;
++		}
++		if (b->streak >= 2 && b->candidate != b->reported) {
++			b->reported = b->candidate;
++			say("rmx3511-btn: %s %s\n", b->name, b->reported ? "down" : "up");
++			hakios_touch_post(b->reported ? HAKIOS_BUTTON_DOWN : HAKIOS_BUTTON_UP,
++			    b->code, 0, 0);
++		}
++	}
++}
++
++/* ---- Spreadtrum SPI3 PIO controller (0x20150000) ---- */
++
++static void
++spi3_init_hw(void)
++{
++	uint32_t val;
++
++	wr(v_apb + AP_APB_SET_OFF, AP_APB_SPI3_EB | AP_APB_SPI3_LFIN_EB);
++	wr(v_clk + AP_CLK_SPI3_OFF, AP_CLK_SRC_192M);
++	spin_us(10);
++
++	/* 192 MHz / (2 * (9 + 1)) = 9.6 MHz */
++	wr(v_spi3 + SPI_CLKD, 9U);
++
++	/* 8-bit transfers, Mode 0 (CPOL=0, CPHA=0 => NG_TX), CS deasserted */
++	val = (8U << SPI_CHNL_LEN_SHIFT) | SPI_NG_TX | SPI_CSN_MASK;
++	wr(v_spi3 + SPI_CTL0, val);
++	wr(v_spi3 + SPI_CTL2, rd(v_spi3 + SPI_CTL2) & ~BIT32(6)); /* DMA off */
++	wr(v_spi3 + SPI_CTL5, 9U);
++	wr(v_spi3 + SPI_CTL7, rd(v_spi3 + SPI_CTL7) & ~(BIT32(15) | (0x7U << 3)));
++	wr(v_spi3 + SPI_INT_EN, 0U);
++	wr(v_spi3 + SPI_INT_CLR, SPI_ALL_INT_CLR);
++	wr(v_spi3 + SPI_FIFO_RST, 1U);
++	wr(v_spi3 + SPI_FIFO_RST, 0U);
++}
++
++static void
++spi3_set_lengths(uint32_t tx_len, uint32_t rx_len)
++{
++	uint32_t c8 = rd(v_spi3 + SPI_CTL8) & ~0xfU;
++
++	wr(v_spi3 + SPI_CTL8, c8 | ((tx_len >> 16) & 0xfU));
++	wr(v_spi3 + SPI_CTL9, tx_len & 0xffffU);
++	if (rx_len != 0U) {
++		uint32_t c10 = rd(v_spi3 + SPI_CTL10) & ~0xfU;
++		wr(v_spi3 + SPI_CTL10, c10 | ((rx_len >> 16) & 0xfU));
++		wr(v_spi3 + SPI_CTL11, rx_len & 0xffffU);
++	}
++}
++
++static int
++spi3_wait_done(uint32_t raw_bit)
++{
++	for (uint32_t i = 0; i < 50000U; i++) {
++		if ((rd(v_spi3 + SPI_INT_RAW) & raw_bit) &&
++		    !(rd(v_spi3 + SPI_STS2) & SPI_TX_BUSY)) {
++			return 0;
++		}
++		spin_us(1);
++	}
++	return -1;
++}
++
++static int
++spi3_xfer(const uint8_t *tx, uint8_t *rx, uint32_t len)
++{
++	uint32_t pos = 0;
++	uint32_t ctl1;
++	int rc = 0;
++
++	if (len == 0U || tx == NULL) {
++		return -1;
++	}
++
++	/* Assert CS0 and configure TX (or TX+RX) mode */
++	wr(v_spi3 + SPI_CTL0, rd(v_spi3 + SPI_CTL0) & ~SPI_CS0_BIT);
++	wr(v_spi3 + SPI_FIFO_RST, 1U);
++	wr(v_spi3 + SPI_FIFO_RST, 0U);
++	wr(v_spi3 + SPI_INT_CLR, SPI_ALL_INT_CLR);
++
++	ctl1 = (rd(v_spi3 + SPI_CTL1) & ~SPI_RTX_MD_MASK) | SPI_TX_MODE | SPI_DO_STAY_MASK;
++	if (rx != NULL) {
++		ctl1 |= SPI_RX_MODE;
++	}
++	wr(v_spi3 + SPI_CTL1, ctl1);
++
++	while (pos < len) {
++		uint32_t chunk = len - pos;
++		if (chunk > SPI_FIFO_BURST) {
++			chunk = SPI_FIFO_BURST;
++		}
++		spi3_set_lengths(chunk, rx != NULL ? chunk : 0U);
++		for (uint32_t i = 0; i < chunk; i++) {
++			wr8(v_spi3 + SPI_TXD, tx[pos + i]);
++		}
++		rc = spi3_wait_done(rx != NULL ? SPI_RX_END_IRQ : SPI_TX_END_IRQ);
++		if (rc != 0) {
++			break;
++		}
++		if (rx != NULL) {
++			for (uint32_t i = 0; i < chunk; i++) {
++				rx[pos + i] = rd8(v_spi3 + SPI_TXD);
++			}
++		}
++		wr(v_spi3 + SPI_INT_CLR, SPI_ALL_INT_CLR);
++		pos += chunk;
++	}
++
++	wr(v_spi3 + SPI_CTL1, rd(v_spi3 + SPI_CTL1) & ~SPI_RTX_MD_MASK);
++	wr(v_spi3 + SPI_CTL0, rd(v_spi3 + SPI_CTL0) | SPI_CSN_MASK);
++	return rc;
++}
++
++/* ---- Novatek NT36672C protocol helpers ---- */
++
++static uint8_t nvt_txbuf[NVT_SRAM_XFER_LEN + 2];
++static uint8_t nvt_rxbuf[256];
++
++static int
++nvt_spi_read(uint8_t *buf, uint16_t len)
++{
++	uint32_t total = (uint32_t)len + 1U; /* +1 DUMMY_BYTE */
++
++	if (total > sizeof(nvt_rxbuf) || total > sizeof(nvt_txbuf) || len < 2U) {
++		return -1;
++	}
++	memset(nvt_txbuf, 0, total);
++	nvt_txbuf[0] = (uint8_t)(buf[0] & 0x7fU);
++	for (uint32_t retry = 0; retry < 5U; retry++) {
++		if (spi3_xfer(nvt_txbuf, nvt_rxbuf, total) == 0) {
++			memcpy(buf + 1, nvt_rxbuf + 2, (size_t)(len - 1U));
++			return 0;
++		}
++	}
++	return -1;
++}
++
++static int
++nvt_spi_write(const uint8_t *buf, uint16_t len)
++{
++	if (len == 0U || len > sizeof(nvt_txbuf)) {
++		return -1;
++	}
++	memcpy(nvt_txbuf, buf, len);
++	nvt_txbuf[0] = (uint8_t)(buf[0] | 0x80U);
++	for (uint32_t retry = 0; retry < 5U; retry++) {
++		if (spi3_xfer(nvt_txbuf, NULL, len) == 0) {
++			return 0;
++		}
++	}
++	return -1;
++}
++
++static int
++nvt_set_page(uint32_t addr)
++{
++	uint8_t cmd[3] = {
++		0xffU,
++		(uint8_t)((addr >> 15) & 0xffU),
++		(uint8_t)((addr >> 7) & 0xffU),
++	};
++	return nvt_spi_write(cmd, sizeof(cmd));
++}
++
++static int
++nvt_write_addr(uint32_t addr, uint8_t data)
++{
++	uint8_t cmd[2];
++
++	if (nvt_set_page(addr) != 0) {
++		return -1;
++	}
++	cmd[0] = (uint8_t)(addr & 0x7fU);
++	cmd[1] = data;
++	return nvt_spi_write(cmd, sizeof(cmd));
++}
++
++static int
++nvt_write_u24(uint32_t addr, uint32_t val)
++{
++	uint8_t cmd[4];
++
++	if (nvt_set_page(addr) != 0) {
++		return -1;
++	}
++	cmd[0] = (uint8_t)(addr & 0x7fU);
++	cmd[1] = (uint8_t)(val & 0xffU);
++	cmd[2] = (uint8_t)((val >> 8) & 0xffU);
++	cmd[3] = (uint8_t)((val >> 16) & 0xffU);
++	return nvt_spi_write(cmd, sizeof(cmd));
++}
++
++static int
++nvt_write_u32(uint32_t addr, uint32_t val)
++{
++	uint8_t cmd[5];
++
++	if (nvt_set_page(addr) != 0) {
++		return -1;
++	}
++	cmd[0] = (uint8_t)(addr & 0x7fU);
++	cmd[1] = (uint8_t)(val & 0xffU);
++	cmd[2] = (uint8_t)((val >> 8) & 0xffU);
++	cmd[3] = (uint8_t)((val >> 16) & 0xffU);
++	cmd[4] = (uint8_t)((val >> 24) & 0xffU);
++	return nvt_spi_write(cmd, sizeof(cmd));
++}
++
++static void
++nvt_bootloader_reset(void)
++{
++	(void)nvt_write_addr(NVT_SWRST_N8_ADDR, 0x69U);
++	rmx_wait_ms(5U);
++}
++
++static bool
++nvt_check_chip_ver(uint32_t addr)
++{
++	uint8_t buf[8];
++
++	for (int retry = 0; retry < 5; retry++) {
++		nvt_bootloader_reset();
++		if (nvt_set_page(addr) != 0) {
++			rmx_wait_ms(10U);
++			continue;
++		}
++		memset(buf, 0, sizeof(buf));
++		buf[0] = (uint8_t)(addr & 0x7fU);
++		if (nvt_spi_read(buf, 7U) == 0) {
++			say("rmx3511-touch: trim(0x%05x) = %02x %02x %02x %02x %02x %02x\n",
++			    addr, buf[1], buf[2], buf[3], buf[4], buf[5], buf[6]);
++			if (buf[4] == 0x72U && buf[5] == 0x66U && buf[6] == 0x03U) {
++				say("rmx3511-touch: detected Novatek NT36672C/NT36675\n");
++				return true;
++			}
++		}
++		rmx_wait_ms(10U);
++	}
++	return false;
++}
++
++static bool
++nvt_probe_chip(void)
++{
++	spi3_init_hw();
++	gpio_config_output(PIN_TOUCH_RST, true);
++
++	gpio_set_level(PIN_TOUCH_RST, false);
++	rmx_wait_ms(1U);
++	(void)nvt_write_addr(NVT_ENG_RST_ADDR, 0x5AU);
++	rmx_wait_ms(1U);
++	gpio_set_level(PIN_TOUCH_RST, true);
++	rmx_wait_ms(10U);
++
++	if (nvt_check_chip_ver(NVT_CHIP_VER_TRIM_ADDR)) {
++		return true;
++	}
++	return nvt_check_chip_ver(NVT_CHIP_VER_OLD_ADDR);
++}
++
++/* ---- Optional rootfs firmware download (novatek_tm_fw.bin) ---- */
++
++struct nvt_bin_sec {
++	uint32_t bin_addr;
++	uint32_t sram_addr;
++	uint32_t size;
++	uint32_t crc;
++};
++
++static uint32_t
++le32_at(const uint8_t *p)
++{
++	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
++	       ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
++}
++
++static bool
++nvt_read_file(const char *path, uint8_t **out_buf, size_t *out_sz)
++{
++	vfs_context_t ctx = vfs_context_kernel();
++	struct vnode_attr va;
++	vnode_t vp = NULL;
++	uint8_t *buf;
++	off_t fsize, off = 0;
++
++	if (vnode_lookup(path, 0, &vp, ctx) != 0) {
++		return false;
++	}
++	VATTR_INIT(&va);
++	VATTR_WANTED(&va, va_data_size);
++	if (vnode_vtype(vp) != VREG || vnode_getattr(vp, &va, ctx) != 0 ||
++	    !VATTR_IS_SUPPORTED(&va, va_data_size) ||
++	    va.va_data_size == 0 || va.va_data_size > NVT_FW_MAX_BYTES) {
++		vnode_put(vp);
++		return false;
++	}
++	fsize = (off_t)va.va_data_size;
++	buf = kalloc_data((size_t)fsize, Z_WAITOK);
++	if (buf == NULL) {
++		vnode_put(vp);
++		return false;
++	}
++	while (off < fsize) {
++		int want = (int)((fsize - off > 4096) ? 4096 : (fsize - off));
++		int resid = 0;
++		if (vn_rdwr(UIO_READ, vp, (caddr_t)(buf + off), want, off, UIO_SYSSPACE,
++		    IO_NOCACHE, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx)) != 0 ||
++		    resid == want) {
++			kfree_data(buf, (size_t)fsize);
++			vnode_put(vp);
++			return false;
++		}
++		off += (off_t)(want - resid);
++	}
++	vnode_put(vp);
++	*out_buf = buf;
++	*out_sz = (size_t)fsize;
++	return true;
++}
++
++static bool
++nvt_download_sram(const uint8_t *fw, size_t fw_sz)
++{
++	struct nvt_bin_sec secs[NVT_MAX_PARTITIONS];
++	uint32_t end, pos, info_n = 0, ovly_n = 0, part_n;
++	bool cascade, find_hdr = false;
++	uint8_t sbuf[NVT_SRAM_XFER_LEN + 1];
++
++	if (fw_sz < 0x100U) {
++		return false;
++	}
++	end = le32_at(fw);
++	cascade = (fw[0x20] & 0x02U) != 0U;
++	pos = 0x30U;
++	while (pos < (cascade ? (end / 2U) : end)) {
++		info_n++;
++		pos += 0x10U;
++	}
++	if (cascade) {
++		info_n++;
++	}
++	ovly_n = (fw[0x28] & 0x10U) ? (fw[0x28] & 0x0fU) : 0U;
++	part_n = 2U + ovly_n + info_n;
++	if (part_n > NVT_MAX_PARTITIONS || cascade) {
++		say("rmx3511-touch: unsupported firmware layout (parts=%u cascade=%d)\n",
++		    part_n, cascade);
++		return false;
++	}
++
++	for (uint32_t i = 0; i < part_n; i++) {
++		if (i < 2U) {
++			secs[i].bin_addr = le32_at(&fw[i * 12U]);
++			secs[i].sram_addr = le32_at(&fw[4U + i * 12U]);
++			secs[i].size = le32_at(&fw[8U + i * 12U]);
++			secs[i].crc = le32_at(&fw[0x18U + i * 4U]);
++		} else if (i < 2U + info_n) {
++			uint32_t p = find_hdr ? (end - 0x10U) : (0x30U + 0x10U * (i - 2U));
++			secs[i].sram_addr = le32_at(&fw[p]);
++			secs[i].size = le32_at(&fw[p + 4U]);
++			secs[i].bin_addr = le32_at(&fw[p + 8U]);
++			secs[i].crc = le32_at(&fw[p + 12U]);
++			if (secs[i].bin_addr < end && secs[i].size != 0U) {
++				find_hdr = true;
++			}
++		} else {
++			uint32_t p = secs[1].bin_addr + 0x10U * (i - 2U - info_n);
++			secs[i].sram_addr = le32_at(&fw[p]);
++			secs[i].size = le32_at(&fw[p + 4U]);
++			secs[i].bin_addr = le32_at(&fw[p + 8U]);
++			secs[i].crc = le32_at(&fw[p + 12U]);
++		}
++		if (secs[i].bin_addr + secs[i].size > fw_sz) {
++			say("rmx3511-touch: bad firmware section %u\n", i);
++			return false;
++		}
++	}
++
++	for (int retry = 0; retry < 3; retry++) {
++		uint8_t bld_crc[2] = { NVT_BLD_CRC_EN_ADDR & 0x7fU, 0xffU };
++		uint8_t cmd[2];
++		bool ok = true;
++
++		nvt_bootloader_reset();
++		/* Program HW CRC info for ILM [0] & DLM [1] (hw_crc == 2 => 3-byte length) */
++		if (nvt_write_u24(NVT_ILM_DES_ADDR, secs[0].sram_addr) != 0 ||
++		    nvt_write_u24(NVT_ILM_LENGTH_ADDR, secs[0].size) != 0 ||
++		    nvt_write_u32(NVT_G_ILM_CSUM_ADDR, secs[0].crc) != 0 ||
++		    nvt_write_u24(NVT_DLM_DES_ADDR, secs[1].sram_addr) != 0 ||
++		    nvt_write_u24(NVT_DLM_LENGTH_ADDR, secs[1].size) != 0 ||
++		    nvt_write_u32(NVT_G_DLM_CSUM_ADDR, secs[1].crc) != 0) {
++			continue;
++		}
++
++		for (uint32_t i = 0; i < part_n && ok; i++) {
++			uint32_t rem = secs[i].size ? (secs[i].size + 1U) : 0U;
++			uint32_t sram = secs[i].sram_addr;
++			uint32_t bin = secs[i].bin_addr;
++
++			while (rem > 0U) {
++				uint32_t chunk = rem > NVT_SRAM_XFER_LEN ? NVT_SRAM_XFER_LEN : rem;
++				if (nvt_set_page(sram) != 0) {
++					ok = false;
++					break;
++				}
++				sbuf[0] = (uint8_t)(sram & 0x7fU);
++				memcpy(sbuf + 1, fw + bin, chunk);
++				if (nvt_spi_write(sbuf, (uint16_t)(chunk + 1U)) != 0) {
++					ok = false;
++					break;
++				}
++				sram += chunk;
++				bin += chunk;
++				rem -= chunk;
++			}
++		}
++		if (!ok) {
++			continue;
++		}
++
++		/* Enable HW BLD CRC, clear reset status, enable FW CRC, set Boot Ready */
++		(void)nvt_set_page(NVT_BLD_CRC_EN_ADDR);
++		(void)nvt_spi_read(bld_crc, 2U);
++		bld_crc[0] = (uint8_t)(NVT_BLD_CRC_EN_ADDR & 0x7fU);
++		bld_crc[1] |= 0x80U;
++		(void)nvt_spi_write(bld_crc, 2U);
++
++		(void)nvt_set_page(NVT_EVENT_BUF_ADDR);
++		cmd[0] = NVT_RESET_COMPLETE_OFF;
++		cmd[1] = 0x00U;
++		(void)nvt_spi_write(cmd, 2U);
++		cmd[0] = NVT_HOST_CMD_OFF;
++		cmd[1] = 0xAEU;
++		(void)nvt_spi_write(cmd, 2U);
++
++		(void)nvt_write_addr(NVT_BOOT_RDY_ADDR, 1U);
++		rmx_wait_ms(5U);
++
++		for (int w = 0; w < 50; w++) {
++			uint8_t rst[2] = { NVT_RESET_COMPLETE_OFF, 0x00U };
++			(void)nvt_set_page(NVT_EVENT_BUF_ADDR);
++			if (nvt_spi_read(rst, 2U) == 0 && (rst[1] & 0xf0U) == NVT_RESET_STATE_INIT) {
++				uint8_t info[40];
++				memset(info, 0, sizeof(info));
++				info[0] = NVT_FWINFO_OFF;
++				(void)nvt_set_page(NVT_EVENT_BUF_ADDR);
++				(void)nvt_spi_read(info, 39U);
++				say("rmx3511-touch: firmware running fw_ver=0x%02x pid=0x%04x (%u sections)\n",
++				    info[1], (uint16_t)(info[35] | (info[36] << 8)), part_n);
++				return true;
++			}
++			rmx_wait_ms(10U);
++		}
++		say("rmx3511-touch: firmware download retry %d timed out\n", retry + 1);
++	}
++	return false;
++}
++
++static void
++nvt_try_activate(void)
++{
++	static const char *const paths[] = {
++		"/vendor/firmware/novatek_tm_fw.bin",
++		"/firmware/novatek_tm_fw.bin",
++		"/etc/firmware/novatek_tm_fw.bin",
++	};
++	uint8_t rst[2] = { NVT_RESET_COMPLETE_OFF, 0x00U };
++
++	/* Brief wait on first boot so md0/rootfs is mounted before vnode_lookup */
++	for (int wait = 0; wait < 25 && !__atomic_load_n(&rmx_leaving, __ATOMIC_SEQ_CST); wait++) {
++		for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
++			uint8_t *fw = NULL;
++			size_t fw_sz = 0;
++			if (nvt_read_file(paths[i], &fw, &fw_sz)) {
++				say("rmx3511-touch: loaded %s (%zu bytes)\n", paths[i], fw_sz);
++				touch_ready = nvt_download_sram(fw, fw_sz);
++				kfree_data(fw, fw_sz);
++				return;
++			}
++		}
++		rmx_wait_ms(200U);
++	}
++
++	/* Fallback check in case firmware is already running in SRAM */
++	(void)nvt_set_page(NVT_EVENT_BUF_ADDR);
++	if (nvt_spi_read(rst, 2U) == 0 && (rst[1] & 0xf0U) == NVT_RESET_STATE_INIT) {
++		touch_ready = true;
++		say("rmx3511-touch: controller firmware already active (rst=0x%02x)\n", rst[1]);
++	} else {
++		say("rmx3511-touch: no novatek_tm_fw.bin in rootfs (/vendor/firmware/); touch standby\n");
++	}
++}
++
++/* ---- Touchscreen polling & coordinate scaling ---- */
++
++static struct {
++	bool     down;
++	uint32_t sx;
++	uint32_t sy;
++} nvt_fingers[NVT_MAX_FINGERS];
++static uint32_t nvt_logged_events;
++
++static void
++touch_poll_step(void)
++{
++	uint8_t pkt[NVT_POINT_BYTES + 1];
++	uint32_t active_mask = 0;
++
++	/* Fast skip when INT pin (AP EIC async bank 2 bit 0) is idle HIGH and nothing down */
++	if (nvt_logged_events > 0) {
++		bool int_high = (rd(v_eic_async + EIC_ASYNC_OFF + EIC_ASYNC_DATA) & 1U) != 0U;
++		bool any_down = false;
++		for (uint32_t i = 0; i < NVT_MAX_FINGERS; i++) {
++			if (nvt_fingers[i].down) {
++				any_down = true;
++				break;
++			}
++		}
++		if (int_high && !any_down) {
++			return;
++		}
++	}
++
++	memset(pkt, 0, sizeof(pkt));
++	pkt[0] = (uint8_t)(NVT_EVENT_BUF_ADDR & 0x7fU);
++	if (nvt_set_page(NVT_EVENT_BUF_ADDR) != 0 || nvt_spi_read(pkt, sizeof(pkt)) != 0) {
++		return;
++	}
++
++	for (uint32_t i = 0; i < NVT_MAX_FINGERS; i++) {
++		uint32_t pos = 1U + 6U * i;
++		uint8_t hdr = pkt[pos];
++		uint8_t id = (uint8_t)(hdr >> 3);
++		uint8_t status = (uint8_t)(hdr & 0x07U);
++
++		if (id == 0U || id > NVT_MAX_FINGERS || (status != 1U && status != 2U)) {
++			continue;
++		}
++		uint32_t raw_x = ((uint32_t)pkt[pos + 1] << 4) | ((uint32_t)pkt[pos + 3] >> 4);
++		uint32_t raw_y = ((uint32_t)pkt[pos + 2] << 4) | ((uint32_t)pkt[pos + 3] & 0x0fU);
++		if (raw_x >= NVT_SCREEN_W || raw_y >= NVT_SCREEN_H) {
++			continue;
++		}
++
++		uint32_t slot = id - 1U;
++		uint32_t sx = (raw_x * 65535U) / (NVT_SCREEN_W - 1U);
++		uint32_t sy = (raw_y * 65535U) / (NVT_SCREEN_H - 1U);
++		active_mask |= (1U << slot);
++
++		if (!nvt_fingers[slot].down) {
++			nvt_fingers[slot].down = true;
++			nvt_fingers[slot].sx = sx;
++			nvt_fingers[slot].sy = sy;
++			if (nvt_logged_events < 10U) {
++				nvt_logged_events++;
++				say("rmx3511-touch: down id=%u x=%u y=%u\n", id, raw_x, raw_y);
++			}
++			hakios_touch_post(HAKIOS_TOUCH_DOWN, slot, sx, sy);
++		} else if (nvt_fingers[slot].sx != sx || nvt_fingers[slot].sy != sy) {
++			nvt_fingers[slot].sx = sx;
++			nvt_fingers[slot].sy = sy;
++			hakios_touch_post(HAKIOS_TOUCH_MOVE, slot, sx, sy);
++		}
++	}
++
++	for (uint32_t slot = 0; slot < NVT_MAX_FINGERS; slot++) {
++		if (nvt_fingers[slot].down && !(active_mask & (1U << slot))) {
++			nvt_fingers[slot].down = false;
++			if (nvt_logged_events < 10U) {
++				nvt_logged_events++;
++				say("rmx3511-touch: up id=%u\n", slot + 1U);
++			}
++			hakios_touch_post(HAKIOS_TOUCH_UP, slot, nvt_fingers[slot].sx, nvt_fingers[slot].sy);
++		}
++	}
++}
++
++/* ---- Main polling thread and lifecycle ---- */
++
++static void
++rmx3511_input_thread(void *arg __unused, wait_result_t wres __unused)
++{
++	uint32_t tick = 0;
++
++	thread_set_thread_name(current_thread(), "rmx3511-input");
++	__atomic_store_n(&rmx_busy, true, __ATOMIC_SEQ_CST);
++
++	if (touch_enabled) {
++		nvt_try_activate();
++	}
++	__atomic_store_n(&rmx_busy, false, __ATOMIC_SEQ_CST);
++
++	while (!__atomic_load_n(&rmx_leaving, __ATOMIC_SEQ_CST)) {
++		__atomic_store_n(&rmx_busy, true, __ATOMIC_SEQ_CST);
++		if (!__atomic_load_n(&rmx_leaving, __ATOMIC_SEQ_CST)) {
++			if (btn_enabled && (tick & 1U) == 0U) {
++				btn_poll_step();
++			}
++			if (touch_enabled && touch_ready) {
++				touch_poll_step();
++			}
++		}
++		__atomic_store_n(&rmx_busy, false, __ATOMIC_SEQ_CST);
++		tick++;
++		rmx_wait_ms(8U);
++	}
++	thread_terminate(current_thread());
++}
++
++void
++hakios_rmx3511_input_init(void)
++{
++	int32_t arg_btn = 1, arg_touch = 1;
++	thread_t th;
++
++	if (!rmx3511_board_active()) {
++		return;
++	}
++	(void)PE_parse_boot_argn("buttons", &arg_btn, sizeof(arg_btn));
++	(void)PE_parse_boot_argn("touchscreen", &arg_touch, sizeof(arg_touch));
++	if (arg_btn == 0 && arg_touch == 0) {
++		return;
++	}
++
++	if (!map_block(&v_gpio, AP_GPIO_PA, AP_GPIO_SIZE, "ap_gpio")) {
++		return;
++	}
++	if (arg_btn != 0) {
++		if (map_block(&v_adi, ADI_PA, ADI_SIZE, "adi") &&
++		    map_block(&v_adi_slave, ADI_SLAVE_PA, ADI_SLAVE_SIZE, "adi_slave")) {
++			btn_enabled = btn_probe_init();
++		}
++	}
++	if (arg_touch != 0) {
++		if (map_block(&v_apb, AP_APB_PA, AP_APB_SIZE, "ap_apb") &&
++		    map_block(&v_clk, AP_CLK_PA, AP_CLK_SIZE, "ap_clk") &&
++		    map_block(&v_spi3, SPI3_PA, SPI3_SIZE, "spi3") &&
++		    map_block(&v_eic_async, EIC_ASYNC_PAGE_PA, 0x1000U, "eic_async")) {
++			touch_enabled = nvt_probe_chip();
++		}
++	}
++
++	if (!btn_enabled && !touch_enabled) {
++		return;
++	}
++	if (kernel_thread_start(rmx3511_input_thread, NULL, &th) == KERN_SUCCESS) {
++		rmx_started = true;
++		thread_deallocate(th);
++	}
++}
++
++void
++hakios_rmx3511_input_quiesce(void)
++{
++	__atomic_store_n(&rmx_leaving, true, __ATOMIC_SEQ_CST);
++	if (!rmx_started) {
++		return;
++	}
++	for (uint32_t i = 0; i < 100000U && __atomic_load_n(&rmx_busy, __ATOMIC_SEQ_CST); i++) {
++		spin_us(10U);
++	}
++}

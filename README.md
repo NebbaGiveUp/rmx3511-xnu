@@ -21,4 +21,4 @@
 - [x] Stage 4B (Task 6): `iPhone10,3` identity + framebuffer RGB/BGRA pixel-order verification
 - [x] Stage 5 (Task 7 Steps 1-3): Standalone read-only UFSHCI 2.1 (`0x20200000`) link reuse, LUN 0 GPT (77 partitions), `/dev/ufs_*` / `/dev/rufs_*`, `boot_a` read-back verified
 - [ ] Stage 5/6 (Task 7 Steps 4-5 & Task 8): iOS 16.5 (`iPhone10,3`) CLI root -> SpringBoard on UFS
-- [ ] Stage 6 (Task 9): Hardware input (`gpio-keys`/PMIC EIC buttons + Novatek NT36672C SPI3 touchscreen)
+- [ ] Stage 6 (Task 9): Hardware input (`gpio-keys`/PMIC EIC buttons + Novatek NT36672C SPI3 touchscreen) *(implemented & built; pending phone test)*
