@@ -850,6 +850,7 @@ dt_prop(&dt_w, "random-seed", seed_buf, sizeof(seed_buf));
 dt_prop_u64(&dt_w, "dram-base", PHYS_BASE);
 dt_prop_u64(&dt_w, "dram-size", WIN_SIZE);
 dt_prop_u32(&dt_w, "debug-enabled", 1);
+dt_prop_u32(&dt_w, "ephemeral-storage", 1);
 dt_prop_u32(&dt_w, "display-scale", 3);
 dt_dsize[0] = FB_WIDTH;
 dt_dsize[1] = FB_HEIGHT;
@@ -986,7 +987,7 @@ ba->machineType = 0;
 ba->deviceTreeP = dt_pa - slide;
 ba->deviceTreeLength = dt_len;
 {
-static const char cmd[] = "debug=0x8 -v rd=md0 ";
+static const char cmd[] = "debug=0x8 -v rd=md0 ipc_legacy=1 ";
 mmio_copy((void *)(uintptr_t)ba->commandLine, cmd, sizeof(cmd));
 }
 printk(KERN_INFO, "[dt4] boot_args complete\n");

@@ -1,0 +1,104 @@
+diff --git a/osfmk/kern/ipc_tt.c b/osfmk/kern/ipc_tt.c
+index a555ffa..c766379 100644
+--- a/osfmk/kern/ipc_tt.c
++++ b/osfmk/kern/ipc_tt.c
+@@ -82,6 +82,7 @@
+ #include <mach/memory_object_types.h>
+ #include <mach/mach_traps.h>
+ #include <mach/task_server.h>
++#include <mach/message.h>
+ #include <mach/thread_act_server.h>
+ #include <mach/mach_host_server.h>
+ #include <mach/host_priv_server.h>
+@@ -2273,6 +2274,69 @@ _kernelrpc_mach_ports_lookup3(
+ 	return KERN_SUCCESS;
+ }
+ 
++kern_return_t
++mach_ports_register(
++	task_t                  task,
++	mach_port_array_t       memory,
++	mach_msg_type_number_t  portsCnt)
++{
++	ipc_port_t ports[TASK_PORT_REGISTER_MAX] = { IP_NULL, IP_NULL, IP_NULL };
++	kern_return_t kr;
++
++	if (task == TASK_NULL || portsCnt > TASK_PORT_REGISTER_MAX ||
++	    (portsCnt > 0 && memory == NULL)) {
++		return KERN_INVALID_ARGUMENT;
++	}
++
++	for (mach_msg_type_number_t i = 0; i < portsCnt; i++) {
++		ports[i] = memory[i].port;
++	}
++
++	kr = _kernelrpc_mach_ports_register3(task, ports[0], ports[1], ports[2]);
++	if (kr != KERN_SUCCESS) {
++		return kr;
++	}
++
++	if (portsCnt > 0) {
++		mach_port_array_free(memory, portsCnt);
++	}
++	return KERN_SUCCESS;
++}
++
++kern_return_t
++mach_ports_lookup(
++	task_t                  task,
++	mach_port_array_t      *portsp,
++	mach_msg_type_number_t *portsCnt)
++{
++	ipc_port_t ports[TASK_PORT_REGISTER_MAX] = { IP_NULL, IP_NULL, IP_NULL };
++	mach_port_array_t memory;
++	kern_return_t kr;
++
++	if (task == TASK_NULL) {
++		return KERN_INVALID_ARGUMENT;
++	}
++
++	memory = mach_port_array_alloc(TASK_PORT_REGISTER_MAX, Z_WAITOK);
++	if (memory == NULL) {
++		return KERN_RESOURCE_SHORTAGE;
++	}
++
++	kr = _kernelrpc_mach_ports_lookup3(task, &ports[0], &ports[1], &ports[2]);
++	if (kr != KERN_SUCCESS) {
++		mach_port_array_free(memory, TASK_PORT_REGISTER_MAX);
++		return kr;
++	}
++
++	for (int i = 0; i < TASK_PORT_REGISTER_MAX; i++) {
++		memory[i].port = ports[i];
++	}
++
++	*portsp = memory;
++	*portsCnt = TASK_PORT_REGISTER_MAX;
++	return KERN_SUCCESS;
++}
++
+ static kern_return_t
+ task_conversion_eval_internal(
+ 	task_t             caller,
+diff --git a/osfmk/mach/task.defs b/osfmk/mach/task.defs
+index f344980..7836d42 100644
+--- a/osfmk/mach/task.defs
++++ b/osfmk/mach/task.defs
+@@ -132,7 +132,7 @@ task_threads(
+  *	Stash a handful of ports for the target task; child
+  *	tasks inherit this stash at task_create time.
+  */
+-#if LIBSYSCALL_INTERFACE
++#if LIBSYSCALL_INTERFACE || defined(KERNEL_SERVER)
+ routine	mach_ports_register(
+ 		target_task	: task_t;
+ 		init_port_set	: mach_port_array_t =
+@@ -148,7 +148,7 @@ routine	_kernelrpc_mach_ports_register3(
+ /*
+  *	Retrieve the stashed ports for the target task.
+  */
+-#if LIBSYSCALL_INTERFACE
++#if LIBSYSCALL_INTERFACE || defined(KERNEL_SERVER)
+ routine	mach_ports_lookup(
+ 		target_task	: task_t;
+ 	out	init_port_set	: mach_port_array_t =
