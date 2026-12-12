@@ -617,6 +617,61 @@ draw_rgb_check();
 return rd_pa;
 }
 
+__asm__(
+".text\n"
+".balign 4096\n"
+"rmx3511_secondary_trampoline:\n"
+"	msr daifset, #0xf\n"
+"	mrs x2, CurrentEL\n"
+"	lsr x2, x2, #2\n"
+"	cmp x2, #2\n"
+"	b.ne 2f\n"
+"	mov x3, #(1 << 31)\n"
+"	msr hcr_el2, x3\n"
+"	mov x3, #3\n"
+"	msr cnthctl_el2, x3\n"
+"	msr cntvoff_el2, xzr\n"
+"	mov x3, #0x33ff\n"
+"	msr cptr_el2, x3\n"
+"	msr hstr_el2, xzr\n"
+"	mrs x3, mpidr_el1\n"
+"	msr vmpidr_el2, x3\n"
+"	mrs x3, midr_el1\n"
+"	msr vpidr_el2, x3\n"
+"	mrs x3, id_aa64pfr0_el1\n"
+"	ubfx x3, x3, #24, #4\n"
+"	cbz x3, 1f\n"
+"	mrs x3, s3_4_c12_c9_5\n"
+"	orr x3, x3, #0xf\n"
+"	msr s3_4_c12_c9_5, x3\n"
+"	isb\n"
+"	msr s3_4_c12_c11_0, xzr\n"
+"1:\n"
+"	mov x3, #0x0800\n"
+"	movk x3, #0x30d0, lsl #16\n"
+"	msr sctlr_el1, x3\n"
+"	mov x3, #(3 << 20)\n"
+"	msr cpacr_el1, x3\n"
+"	mov x3, #0x3c5\n"
+"	msr spsr_el2, x3\n"
+"	msr elr_el2, x0\n"
+"	ic iallu\n"
+"	dsb sy\n"
+"	isb\n"
+"	eret\n"
+"2:\n"
+"	mrs x3, sctlr_el1\n"
+"	bic x3, x3, #0x1\n"
+"	bic x3, x3, #0x4\n"
+"	bic x3, x3, #0x1000\n"
+"	msr sctlr_el1, x3\n"
+"	ic iallu\n"
+"	dsb sy\n"
+"	isb\n"
+"	br x0\n"
+);
+extern void rmx3511_secondary_trampoline(void);
+
 __attribute__((noreturn)) static void drop_el2_and_jump(uint64_t entry_pa, uint64_t ba_pa)
 {
 __asm__ volatile(
@@ -801,6 +856,7 @@ dt_dsize[1] = FB_HEIGHT;
 dt_prop(&dt_w, "display-size", (const void *)(uintptr_t)dt_dsize, sizeof(dt_dsize));
 dt_prop_u32(&dt_w, "display-rotation", 0);
 dt_prop_str(&dt_w, "psci-method", "smc");
+dt_prop_u64(&dt_w, "hakios,secondary-entry", (uint64_t)(uintptr_t)rmx3511_secondary_trampoline);
 dt_prop_str(&dt_w, "darwin-board", "rmx3511");
 dt_prop_u64(&dt_w, "unique-chip-id", 0x0000351192300001ULL);
 dt_prop_u32(&dt_w, "chip-id", 0x8015);
@@ -942,6 +998,7 @@ print_hex("top          ", top);
 print_hex("entry_pa     ", entry_pa);
 printk(KERN_INFO, "[xnu] flushing caches and dropping EL2 -> EL1...\n");
 
+dcache_clean_poc((uint64_t)(uintptr_t)rmx3511_secondary_trampoline, 512ULL);
 dcache_clean_poc(kern_lo, top - kern_lo);
 dcache_clean_poc(PANIC_LOG_BASE, PANIC_LOG_SIZE);
 delay_sec(2);
