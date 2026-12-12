@@ -1,0 +1,14 @@
+diff --git a/osfmk/ipc/ipc_policy.c b/osfmk/ipc/ipc_policy.c
+index 75b3536..628a24b 100644
+--- a/osfmk/ipc/ipc_policy.c
++++ b/osfmk/ipc/ipc_policy.c
+@@ -612,7 +612,8 @@ ipc_validate_local_port(
+ 		}
+ 	}
+ 
+-	if (policy_violation != IPC_SEC_POLICY_NONE) {
++	if (policy_violation != IPC_SEC_POLICY_NONE &&
++	    ipc_sec_is_policy_enforced(policy_violation)) {
+ 		ipc_triage_policy_violation_and_expect_deny(
+ 			policy_violation,
+ 			current_space(),
