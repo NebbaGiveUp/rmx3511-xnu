@@ -1,0 +1,13 @@
+diff --git a/arch/aarch64/linker.lds.S b/arch/aarch64/linker.lds.S
+index de350f1..8833a05 100644
+--- a/arch/aarch64/linker.lds.S
++++ b/arch/aarch64/linker.lds.S
+@@ -44,7 +44,7 @@ SECTIONS
+ 	}
+ 
+ #ifndef CONFIG_RAMDISK_NO_COPY
+-	.ramdisk ALIGN(4096) : {
++	.ramdisk ALIGN(16384) : {
+ 		ramdisk = .;
+ 		RAMDISK_PATH
+ 	}
