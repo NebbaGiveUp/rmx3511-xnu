@@ -1,0 +1,928 @@
+diff --git a/iokit/Kernel/BoardGPU.cpp b/iokit/Kernel/BoardGPU.cpp
+index 8f4aeb1..5c28c50 100644
+--- a/iokit/Kernel/BoardGPU.cpp
++++ b/iokit/Kernel/BoardGPU.cpp
+@@ -74,12 +74,79 @@ static void gpuSayWhose(void);
+ bool hakios_gpu_recover(void);
+ void hakios_gpu_stop(void);
+ 
++#define HAKIOS_MALI_MAP_NOEXEC  (1U << 0)
++#define HAKIOS_MALI_MAP_NC      (1U << 1)
++#define HAKIOS_MALI_MAP_RO      (1U << 2)
++bool hakios_mali_ready(void);
++bool hakios_mali_parameter(uint32_t which, uint64_t * value);
++uint64_t hakios_mali_address(uint64_t size);
++void hakios_mali_address_free(uint64_t address, uint64_t size);
++bool hakios_mali_map(uint64_t address, uint64_t phys, uint32_t flags);
++void hakios_mali_mapped(void);
++bool hakios_mali_unmap(uint64_t address, uint64_t size);
++void hakios_mali_to_memory(void * start, uint64_t size);
++uint64_t hakios_mali_submit(uint64_t jc, uint32_t requirements, bool * out_fault);
++bool hakios_mali_wait_fence(uint64_t fence, uint64_t timeout_ms);
++bool hakios_mali_done64(uint64_t fence);
++uint64_t hakios_mali_last64(void);
++void hakios_mali_caches_clean_inv(void);
++void hakios_mali_stop(void);
++void hakios_mali_record_test(const char * line);
++
+ void HakiosGPUStart(void);
+ void HakiosGPUStop(void);
+ void MiniIOMobileFramebufferShow(const uint8_t * pixels, uint32_t width, uint32_t height, uint32_t rowBytes);
+ void MiniIOMobileFramebufferPanel(uint32_t * width, uint32_t * height);
+ }
+ 
++static inline bool
++gpuReady(void)
++{
++	return hakios_mali_ready() || hakios_gpu_ready();
++}
++
++static inline uint64_t
++gpuAddressAlloc(uint64_t size)
++{
++	return hakios_mali_ready() ? hakios_mali_address(size) : hakios_gpu_address(size);
++}
++
++static inline void
++gpuAddressFree(uint64_t address, uint64_t size)
++{
++	if (hakios_mali_ready()) {
++		hakios_mali_address_free(address, size);
++	} else {
++		hakios_gpu_address_free(address, size);
++	}
++}
++
++static inline bool
++gpuUnmapPages(uint64_t address, uint64_t size)
++{
++	return hakios_mali_ready() ? hakios_mali_unmap(address, size) : hakios_gpu_unmap(address, size);
++}
++
++static inline void
++gpuMapped(void)
++{
++	if (hakios_mali_ready()) {
++		hakios_mali_mapped();
++	} else {
++		hakios_gpu_mapped();
++	}
++}
++
++static inline void
++gpuToMemory(void * start, uint64_t size)
++{
++	if (hakios_mali_ready()) {
++		hakios_mali_to_memory(start, size);
++	} else {
++		hakios_gpu_to_memory(start, size);
++	}
++}
++
+ /* Linux's include/uapi/drm/msm_drm.h and drm.h: the requests' numbers and structures. */
+ enum {
+ 	kDrmGemClose            = 0x09,
+@@ -101,6 +168,21 @@ enum {
+ 	kHakiosGPUWorked       = 0x7d,         /* ours: how long the 3D core itself has worked, and on how many */
+ 	kHakiosSurface         = 0x7e,         /* ours: an IOSurface's memory as a buffer */
+ 	kHakiosShow            = 0x7f,         /* ours: pixels of the caller's onto the panel, to see a test's result */
++
++	/* Mali-G57 Panfrost bridge (include/uapi/drm/panfrost_drm.h + syncobj + IOSurface) */
++	kPanfrostGetParam        = 0x100,
++	kPanfrostCreateBO        = 0x101,
++	kPanfrostMmapBO          = 0x102,
++	kPanfrostDestroyBO       = 0x103,
++	kPanfrostSubmit          = 0x104,
++	kPanfrostWaitBO          = 0x105,
++	kPanfrostMadvise         = 0x106,
++	kPanfrostImportIOSurface = 0x107,
++	kPanfrostSyncobjCreate   = 0x108,
++	kPanfrostSyncobjDestroy  = 0x109,
++	kPanfrostSyncobjWait     = 0x10a,
++	kPanfrostSyncobjReset    = 0x10b,
++	kPanfrostTestReport      = 0x10c,
+ };
+ 
+ struct msm_timespec {
+@@ -175,6 +257,73 @@ struct hakios_host {
+ 	uint32_t flags;                         /* MSM_BO_GPU_READONLY, or 0 */
+ };
+ #define GPU_BUFFER_HOST         0x40000000u     /* in gpu_buffer.flags: a kHakiosHost buffer (never kept for another) */
++#define GPU_BUFFER_MALI_HEAP    0x20000000u
++#define GPU_BUFFER_MALI_NOEXEC  0x10000000u
++#define GPU_BUFFER_MALI_NC      0x08000000u
++#define MALI_BO_NOEXEC          1u
++#define MALI_BO_HEAP            2u
++#define MALI_BO_HEAP_CAP        (8ull << 20)
++#define MALI_SYNCOBJ_MAX        256u
++#define MALI_SYNCOBJ_SIG_INIT   1u
++#define MALI_SYNCOBJ_WAIT_ALL   1u
++
++struct panfrost_param {
++	uint32_t param, pad;
++	uint64_t value;
++};
++struct panfrost_create_bo {
++	uint32_t size, flags, handle, pad;
++	uint64_t offset;
++};
++struct panfrost_mmap_bo {
++	uint32_t handle, flags;
++	uint64_t offset;
++};
++struct panfrost_submit {
++	uint64_t jc;
++	uint64_t in_syncs;
++	uint32_t in_sync_count;
++	uint32_t out_sync;
++	uint64_t bo_handles;
++	uint32_t bo_handle_count;
++	uint32_t requirements;
++	uint64_t fence;
++};
++struct panfrost_wait_bo {
++	uint32_t handle, pad;
++	int64_t timeout_ns;
++};
++struct panfrost_madvise {
++	uint32_t handle, madv, retained;
++};
++struct panfrost_import_iosurface {
++	uint32_t surface_id, flags, handle, row_bytes;
++	uint64_t gpu_va, size;
++	uint32_t offset, width, height, pixel_format;
++};
++struct panfrost_syncobj_create {
++	uint32_t flags, handle;
++};
++struct panfrost_syncobj_handle {
++	uint32_t handle, pad;
++};
++struct panfrost_syncobj_wait {
++	uint64_t handles;
++	int64_t timeout_ns;
++	uint32_t count_handles, flags, first_signaled, pad;
++};
++struct panfrost_syncobj_array {
++	uint64_t handles;
++	uint32_t count_handles, pad;
++};
++struct panfrost_test_report {
++	char line[256];
++};
++struct mali_syncobj {
++	bool used;
++	bool signaled;
++	uint64_t fence;
++};
+ 
+ struct hakios_surface {
+ 	uint32_t surface;                       /* the IOSurface's ID */
+@@ -351,7 +500,7 @@ MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds)
+ 
+ 	if (fence != 0 && gGPULock != NULL) {
+ 		IOLockLock(gGPULock);
+-		done = !hakios_gpu_ready() || gpuWait(fence, milliseconds);
++		done = !gpuReady() || (hakios_mali_ready() ? true : gpuWait(fence, milliseconds));
+ 		IOLockUnlock(gGPULock);
+ 	}
+ 	return done;
+@@ -400,6 +549,22 @@ millisecondsUntil(const struct msm_timespec * when)
+ 	return (uint64_t) left / NSEC_PER_MSEC > GPU_PATIENCE_MS ? GPU_PATIENCE_MS : (uint64_t) left / NSEC_PER_MSEC;
+ }
+ 
++static uint64_t
++panfrostMsUntil(int64_t timeout_ns)
++{
++	uint64_t now;
++
++	if (timeout_ns <= 0) {
++		return 0;
++	}
++	absolutetime_to_nanoseconds(mach_continuous_time(), &now);
++	if (timeout_ns <= (int64_t) now) {
++		return 0;
++	}
++	uint64_t diff_ms = ((uint64_t) timeout_ns - now) / NSEC_PER_MSEC;
++	return diff_ms > GPU_PATIENCE_MS ? GPU_PATIENCE_MS : diff_ms;
++}
++
+ /*
+  * A wait that was to end at a time that had passed when it was asked for, and the GPU was not
+  * done: whoever asked goes on as if it were (a picture is shown half drawn). That is what comes
+@@ -474,7 +639,11 @@ void
+ HakiosGPUStop(void)
+ {
+ 	IOLockLock(gGPULock);
+-	hakios_gpu_stop();
++	if (hakios_mali_ready()) {
++		hakios_mali_stop();
++	} else {
++		hakios_gpu_stop();
++	}
+ 	IOLockUnlock(gGPULock);
+ }
+ 
+@@ -494,6 +663,8 @@ struct gpu_buffer {
+ 	uint32_t                        fence;          /* the last submission that names it (0: none has) */
+ 	uint64_t                        flushSize;      /* what of it is pushed out of the cache, when not all (0: all) */
+ 	IOMemoryMap *                   map;            /* a kHakiosHost buffer's pages in the kernel (for the cache pushes) */
++	IOMemoryMap *                   userMap;        /* kPanfrostMmapBO task mapping lifetime */
++	uint64_t                        panfrostFence;  /* 64-bit Mali completion fence */
+ 	uint32_t                        flushed;        /* the submission (fFlushes) that last looked at it for the cache: once a submission */
+ };
+ 
+@@ -510,6 +681,7 @@ struct gpu_left {
+ 	MiniIOSurface *                 surface;
+ 	bool                            client;
+ 	uint64_t                        address, size;
++	uint64_t                        panfrostFence;
+ 	uint32_t                        fence, flags;
+ };
+ #define GPU_LEFT                64
+@@ -568,6 +740,8 @@ class HakiosGPUUserClient : public IOUserClient
+ 	uint32_t                fLeftCount, fLeftRoom;
+ 	struct gpu_kept         fKept[GPU_KEPT];
+ 	uint64_t                fKeptBytes;
++	struct mali_syncobj     fSyncobjs[MALI_SYNCOBJ_MAX];
++	uint64_t                fPanfrostLastFence;
+ 
+ 	struct gpu_buffer * buffer(uint32_t handle);
+ 	struct gpu_buffer * newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint64_t size, uint32_t flags, uint32_t * handle,
+@@ -585,6 +759,15 @@ class HakiosGPUUserClient : public IOUserClient
+ 	IOReturn gemInfo(struct msm_gem_info * request);
+ 	IOReturn submit(struct msm_gem_submit * request);
+ 	IOReturn show(const struct hakios_show * request);
++	IOReturn panfrostCreateBO(struct panfrost_create_bo * request);
++	IOReturn panfrostMmapBO(struct panfrost_mmap_bo * request);
++	IOReturn panfrostImportIOSurface(struct panfrost_import_iosurface * request);
++	IOReturn panfrostSubmit(struct panfrost_submit * request);
++	IOReturn panfrostWaitBO(struct panfrost_wait_bo * request);
++	IOReturn panfrostSyncobjCreate(struct panfrost_syncobj_create * request);
++	IOReturn panfrostSyncobjDestroy(const struct panfrost_syncobj_handle * request);
++	IOReturn panfrostSyncobjWait(struct panfrost_syncobj_wait * request);
++	IOReturn panfrostSyncobjReset(const struct panfrost_syncobj_array * request);
+ 
+ public:
+ 	bool says(uint64_t address, const char * which);
+@@ -812,7 +995,7 @@ HakiosGPUUserClient::initWithTask(task_t owningTask, void * securityID, UInt32 t
+ bool
+ HakiosGPUUserClient::start(IOService * provider)
+ {
+-	if (!hakios_gpu_ready() || !IOUserClient::start(provider)) {
++	if (!gpuReady() || !IOUserClient::start(provider)) {
+ 		return false;
+ 	}
+ 	fBuffers = IONewZero(struct gpu_buffer, GPU_BUFFERS);
+@@ -864,11 +1047,17 @@ HakiosGPUUserClient::freeBuffer(struct gpu_buffer * slot)
+ 	slot->memory = NULL;
+ 	slot->surface = NULL;
+ 	slot->map = NULL;
++	slot->userMap = NULL;
+ 	slot->client = false;
+ 	fBufferCount--;
+ 	fBufferBytes -= b->size;
++	if (b->userMap != NULL) {
++		b->userMap->release();
++		b->userMap = NULL;
++	}
+ 
+-	bool busy = hakios_gpu_ready() && b->fence != 0 && !hakios_gpu_done(b->fence);
++	bool busy = gpuReady() && (b->panfrostFence != 0 ? !hakios_mali_done64(b->panfrostFence) :
++	    (b->fence != 0 && !hakios_gpu_done(b->fence)));
+ 
+ 	if (busy && fLeftCount == fLeftRoom) {
+ 		reap();                                 /* (those the GPU is done with by now make room first) */
+@@ -888,7 +1077,7 @@ HakiosGPUUserClient::freeBuffer(struct gpu_buffer * slot)
+ 		}
+ 	}
+ 	if (busy && fLeftCount == fLeftRoom) {
+-		busy = !gpuWait(b->fence, 1000);        /* (nowhere to keep it: this one is waited for) */
++		busy = b->panfrostFence != 0 ? !hakios_mali_wait_fence(b->panfrostFence, 1000) : !gpuWait(b->fence, 1000);        /* (nowhere to keep it: this one is waited for) */
+ 	}
+ 	if (busy && fLeftCount < fLeftRoom) {
+ 		struct gpu_left * left = &fLeft[fLeftCount++];
+@@ -899,6 +1088,7 @@ HakiosGPUUserClient::freeBuffer(struct gpu_buffer * slot)
+ 		left->client = b->client;
+ 		left->address = b->address;
+ 		left->size = b->size;
++		left->panfrostFence = b->panfrostFence;
+ 		left->fence = b->fence;
+ 		left->flags = b->flags;
+ 	} else {
+@@ -918,12 +1108,12 @@ HakiosGPUUserClient::freeBuffer(struct gpu_buffer * slot)
+ 			if (said++ < 8) {
+ 				IOLog("HakiosGPU: the GPU is not done with what it was given: a buffer of %llu bytes stays its own\n", b->size);
+ 			}
+-		} else if (b->surface == NULL && !b->client && hakios_gpu_ready() &&
++		} else if (b->surface == NULL && !b->client && gpuReady() &&
+ 		    keep(b->memory, b->kernel, b->address, b->size, b->flags)) {
+ 			b->memory = NULL;               /* (now the kept one's) */
+-		} else if (hakios_gpu_ready()) {
+-			if (hakios_gpu_unmap(b->address, b->size)) {
+-				hakios_gpu_address_free(b->address, b->size);
++		} else if (gpuReady()) {
++			if (gpuUnmapPages(b->address, b->size)) {
++				gpuAddressFree(b->address, b->size);
+ 			} else {
+ 				if (b->memory != NULL) b->memory->retain();    /* (the 3D core may still reach them: the pages, and the addresses, stay its own) */
+ 			}
+@@ -946,17 +1136,19 @@ HakiosGPUUserClient::reap(void)
+ {
+ 	for (uint32_t i = 0; i < fLeftCount;) {
+ 		struct gpu_left * left = &fLeft[i];
++		bool done = left->panfrostFence != 0 ? hakios_mali_done64(left->panfrostFence) :
++		    hakios_gpu_done(left->fence);
+ 
+-		if (hakios_gpu_ready() && !hakios_gpu_done(left->fence)) {
++		if (gpuReady() && !done) {
+ 			i++;
+ 			continue;
+ 		}
+-		if (left->surface == NULL && !left->client && hakios_gpu_ready() &&
++		if (left->surface == NULL && !left->client && gpuReady() &&
+ 		    keep(left->memory, NULL, left->address, left->size, left->flags)) {
+ 			left->memory = NULL;
+-		} else if (hakios_gpu_ready()) {
+-			if (hakios_gpu_unmap(left->address, left->size)) {
+-				hakios_gpu_address_free(left->address, left->size);
++		} else if (gpuReady()) {
++			if (gpuUnmapPages(left->address, left->size)) {
++				gpuAddressFree(left->address, left->size);
+ 			} else {
+ 				if (left->memory != NULL) left->memory->retain(); /* (the 3D core may still reach them: the pages, and the addresses, stay its own) */
+ 			}
+@@ -1017,6 +1209,9 @@ HakiosGPUUserClient::clientClose(void)
+ 		if (hakios_gpu_ready() && fLastFence != 0) {
+ 			gpuWait(fLastFence, 1000);
+ 		}
++		if (hakios_mali_ready() && fPanfrostLastFence != 0) {
++			(void)hakios_mali_wait_fence(fPanfrostLastFence, 1000);
++		}
+ 		giveBack();
+ 		if (fLeftCount != 0) {
+ 			IOLog("HakiosGPU: the GPU is not done with %u buffers of a program that is gone: they stay its own\n", fLeftCount);
+@@ -1101,7 +1296,7 @@ HakiosGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint6
+ 			break;
+ 		}
+ 	}
+-	if (b == NULL || (b->address = hakios_gpu_address(size)) == 0) {
++	if (b == NULL || (b->address = gpuAddressAlloc(size)) == 0) {
+ 		if (gpuRefusalSaid()) {
+ 			IOLog("HakiosGPU: no %s left for a buffer of %llu bytes\n", b ? "addresses" : "handles", size);
+ 		}
+@@ -1128,12 +1323,22 @@ HakiosGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint6
+ 			phys = memory->getPhysicalSegment(from + offset, &got, kIOMemoryMapperNone);
+ 		}
+ 
+-		mapped = phys != 0 && hakios_gpu_map(b->address + offset, phys, flags & MSM_BO_GPU_READONLY);
++		if (phys == 0) {
++			mapped = false;
++		} else if (hakios_mali_ready()) {
++			uint32_t mflags = 0;
++			if (flags & GPU_BUFFER_MALI_NOEXEC) mflags |= HAKIOS_MALI_MAP_NOEXEC;
++			if (flags & GPU_BUFFER_MALI_NC)     mflags |= HAKIOS_MALI_MAP_NC;
++			if (flags & MSM_BO_GPU_READONLY)    mflags |= HAKIOS_MALI_MAP_RO;
++			mapped = hakios_mali_map(b->address + offset, phys, mflags);
++		} else {
++			mapped = hakios_gpu_map(b->address + offset, phys, flags & MSM_BO_GPU_READONLY);
++		}
+ 	}
+-	hakios_gpu_mapped();
++	gpuMapped();
+ 	if (!mapped) {
+-		(void)hakios_gpu_unmap(b->address, size);
+-		hakios_gpu_address_free(b->address, size);
++		(void)gpuUnmapPages(b->address, size);
++		gpuAddressFree(b->address, size);
+ 		IOLog("HakiosGPU: a buffer of %llu bytes cannot be entered into the GPU's address space\n", size);
+ 		return NULL;
+ 	}
+@@ -1143,10 +1348,12 @@ HakiosGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint6
+ 	b->pushed = 0;
+ 	b->seen = false;
+ 	b->fence = 0;
++	b->panfrostFence = 0;
+ 	b->flushSize = 0;
+ 	b->flushed = 0;
+ 	b->surface = NULL;
+ 	b->map = NULL;
++	b->userMap = NULL;
+ 	b->client = false;
+ 	fBufferCount++;
+ 	fBufferBytes += size;
+@@ -1160,9 +1367,9 @@ HakiosGPUUserClient::dropKept(struct gpu_kept * k)
+ 	if (k->memory == NULL) {
+ 		return;
+ 	}
+-	if (hakios_gpu_ready()) {
+-		if (hakios_gpu_unmap(k->address, k->size)) {
+-			hakios_gpu_address_free(k->address, k->size);
++	if (gpuReady()) {
++		if (gpuUnmapPages(k->address, k->size)) {
++			gpuAddressFree(k->address, k->size);
+ 		} else {
+ 			k->memory->retain();    /* (the 3D core may still reach them: the pages, and the addresses, stay its own) */
+ 		}
+@@ -1176,7 +1383,7 @@ HakiosGPUUserClient::dropKept(struct gpu_kept * k)
+ bool
+ HakiosGPUUserClient::keep(IOMemoryDescriptor * memory, uint8_t * kernel, uint64_t address, uint64_t size, uint32_t flags)
+ {
+-	if (flags & GPU_BUFFER_HOST) {
++	if (flags & (GPU_BUFFER_HOST | GPU_BUFFER_MALI_HEAP)) {
+ 		return false;                   /* the program's own pages: never another's */
+ 	}
+ 	if (fClosed) {
+@@ -1293,7 +1500,7 @@ HakiosGPUUserClient::gemNew(struct msm_gem_new * request)
+ 		IOMemoryMap * passing = memory->map(kIOMapAnywhere | kIOMapDefaultCache);
+ 		if (passing != NULL) {
+ 			bzero((void *) passing->getVirtualAddress(), (size_t) size);
+-			hakios_gpu_to_memory((void *) passing->getVirtualAddress(), size);
++			gpuToMemory((void *) passing->getVirtualAddress(), size);
+ 			passing->release();
+ 		}
+ 	}
+@@ -1439,7 +1646,7 @@ HakiosGPUUserClient::surfaceBuffer(struct hakios_surface * request)
+ 	if (b != NULL) {
+ 		memory->release();
+ 		MiniIOSurfaceDrop(s);
+-	} else if ((b = newBuffer(s->memory, PAGE_SIZE, mapped, 0, &request->handle, 0, size)) != NULL) {
++	} else if ((b = newBuffer(s->memory, PAGE_SIZE, mapped, hakios_mali_ready() ? GPU_BUFFER_MALI_NOEXEC : 0, &request->handle, 0, size)) != NULL) {
+ 		b->memory = memory;
+ 		b->kernel = s->kbase + PAGE_SIZE;
+ 		b->flushSize = size;
+@@ -2071,6 +2278,391 @@ HakiosGPUUserClient::clientMemoryForType(UInt32 type, IOOptionBits * options, IO
+ 	return ret;
+ }
+ 
++IOReturn
++HakiosGPUUserClient::panfrostCreateBO(struct panfrost_create_bo * request)
++{
++	uint64_t size = round_page_64(request->size);
++	struct msm_gem_new gemReq;
++	struct gpu_buffer * b;
++	IOReturn ret;
++
++	if (!hakios_mali_ready() || size == 0) {
++		return kIOReturnBadArgument;
++	}
++	if ((request->flags & MALI_BO_HEAP) != 0 && size > MALI_BO_HEAP_CAP) {
++		size = MALI_BO_HEAP_CAP;
++	}
++	bzero(&gemReq, sizeof(gemReq));
++	gemReq.size = size;
++	if ((request->flags & MALI_BO_NOEXEC) != 0) {
++		gemReq.flags |= GPU_BUFFER_MALI_NOEXEC;
++	}
++	if ((request->flags & MALI_BO_HEAP) != 0) {
++		gemReq.flags |= GPU_BUFFER_MALI_HEAP;
++	}
++	ret = gemNew(&gemReq);
++	if (ret != kIOReturnSuccess) {
++		return ret;
++	}
++	IOLockLock(gGPULock);
++	b = buffer(gemReq.handle);
++	if (b != NULL) {
++		request->handle = gemReq.handle;
++		request->offset = b->address;
++	} else {
++		ret = kIOReturnNoMemory;
++	}
++	IOLockUnlock(gGPULock);
++	return ret;
++}
++
++IOReturn
++HakiosGPUUserClient::panfrostMmapBO(struct panfrost_mmap_bo * request)
++{
++	struct gpu_buffer * b;
++	IOMemoryDescriptor * mem;
++	IOMemoryMap * map;
++
++	if (!hakios_mali_ready()) {
++		return kIOReturnUnsupported;
++	}
++	IOLockLock(gGPULock);
++	b = fClosed ? NULL : buffer(request->handle);
++	if (b == NULL) {
++		IOLockUnlock(gGPULock);
++		return kIOReturnBadArgument;
++	}
++	if (b->userMap != NULL) {
++		request->offset = b->userMap->getAddress();
++		b->seen = true;
++		IOLockUnlock(gGPULock);
++		return kIOReturnSuccess;
++	}
++	mem = b->memory;
++	mem->retain();
++	IOLockUnlock(gGPULock);
++
++	map = mem->createMappingInTask(fTask, 0, kIOMapAnywhere | (gGPUCached ? 0 : kIOMapWriteCombineCache));
++	mem->release();
++	if (map == NULL) {
++		return kIOReturnVMError;
++	}
++
++	IOLockLock(gGPULock);
++	b = fClosed ? NULL : buffer(request->handle);
++	if (b == NULL || b->memory != mem) {
++		IOLockUnlock(gGPULock);
++		map->release();
++		return fClosed ? kIOReturnNotOpen : kIOReturnBadArgument;
++	}
++	if (b->userMap != NULL) {
++		request->offset = b->userMap->getAddress();
++		IOLockUnlock(gGPULock);
++		map->release();
++		return kIOReturnSuccess;
++	}
++	b->userMap = map;
++	b->seen = true;
++	request->offset = map->getAddress();
++	IOLockUnlock(gGPULock);
++	return kIOReturnSuccess;
++}
++
++IOReturn
++HakiosGPUUserClient::panfrostImportIOSurface(struct panfrost_import_iosurface * request)
++{
++	struct hakios_surface sreq;
++	struct gpu_buffer * b;
++	IOReturn ret;
++
++	if (!hakios_mali_ready()) {
++		return kIOReturnUnsupported;
++	}
++	bzero(&sreq, sizeof(sreq));
++	sreq.surface = request->surface_id;
++	ret = surfaceBuffer(&sreq);
++	if (ret != kIOReturnSuccess) {
++		return ret;
++	}
++	IOLockLock(gGPULock);
++	b = buffer(sreq.handle);
++	if (b == NULL) {
++		IOLockUnlock(gGPULock);
++		return kIOReturnNotFound;
++	}
++	request->handle = sreq.handle;
++	request->gpu_va = b->address;
++	request->size = sreq.size;
++	request->offset = sreq.offset;
++	request->row_bytes = sreq.rowBytes;
++	request->width = sreq.width;
++	request->height = sreq.height;
++	request->pixel_format = sreq.pixelFormat;
++	IOLockUnlock(gGPULock);
++	return kIOReturnSuccess;
++}
++
++IOReturn
++HakiosGPUUserClient::panfrostSubmit(struct panfrost_submit * request)
++{
++	uint32_t * inSyncs = NULL;
++	uint32_t * handles = NULL;
++	uint64_t waitFences[64];
++	uint32_t waitCount = 0;
++	bool fault = false;
++	uint64_t seq = 0;
++	IOReturn ret = kIOReturnBadArgument;
++
++	if (!hakios_mali_ready() || request->jc == 0 || request->bo_handle_count > GPU_SUBMIT_BOS ||
++	    request->in_sync_count > 64) {
++		return kIOReturnBadArgument;
++	}
++	if (request->in_sync_count != 0) {
++		if (request->in_syncs == 0) {
++			return kIOReturnBadArgument;
++		}
++		inSyncs = IONew(uint32_t, request->in_sync_count);
++		if (inSyncs == NULL) {
++			return kIOReturnNoMemory;
++		}
++		if (copyin((user_addr_t) request->in_syncs, inSyncs, request->in_sync_count * sizeof(uint32_t)) != 0) {
++			ret = kIOReturnVMError;
++			goto out;
++		}
++	}
++	if (request->bo_handle_count != 0) {
++		if (request->bo_handles == 0) {
++			ret = kIOReturnBadArgument;
++			goto out;
++		}
++		handles = IONew(uint32_t, request->bo_handle_count);
++		if (handles == NULL) {
++			ret = kIOReturnNoMemory;
++			goto out;
++		}
++		if (copyin((user_addr_t) request->bo_handles, handles, request->bo_handle_count * sizeof(uint32_t)) != 0) {
++			ret = kIOReturnVMError;
++			goto out;
++		}
++	}
++
++	IOLockLock(gGPULock);
++	for (uint32_t i = 0; i < request->in_sync_count; i++) {
++		uint32_t sh = inSyncs[i];
++		if (sh == 0 || sh > MALI_SYNCOBJ_MAX || !fSyncobjs[sh - 1].used) {
++			IOLockUnlock(gGPULock);
++			ret = kIOReturnBadArgument;
++			goto out;
++		}
++		if (fSyncobjs[sh - 1].signaled && fSyncobjs[sh - 1].fence != 0) {
++			waitFences[waitCount++] = fSyncobjs[sh - 1].fence;
++		}
++	}
++	IOLockUnlock(gGPULock);
++
++	for (uint32_t i = 0; i < waitCount; i++) {
++		if (!hakios_mali_wait_fence(waitFences[i], GPU_PATIENCE_MS)) {
++			ret = kIOReturnTimeout;
++			goto out;
++		}
++	}
++
++	IOLockLock(gGPULock);
++	for (uint32_t i = 0; i < request->bo_handle_count; i++) {
++		struct gpu_buffer * b = buffer(handles[i]);
++		if (b == NULL) {
++			IOLockUnlock(gGPULock);
++			ret = kIOReturnBadArgument;
++			goto out;
++		}
++		if ((b->surface != NULL || b->client || gGPUCached) && b->kernel != NULL && b->flushSize != 0) {
++			hakios_mali_to_memory(b->kernel, b->flushSize);
++		}
++	}
++	if (request->out_sync != 0 &&
++	    (request->out_sync > MALI_SYNCOBJ_MAX || !fSyncobjs[request->out_sync - 1].used)) {
++		IOLockUnlock(gGPULock);
++		ret = kIOReturnBadArgument;
++		goto out;
++	}
++	IOLockUnlock(gGPULock);
++
++	seq = hakios_mali_submit(request->jc, request->requirements, &fault);
++	if (seq == 0) {
++		ret = fault ? kIOReturnAborted : kIOReturnTimeout;
++		goto out;
++	}
++
++	IOLockLock(gGPULock);
++	for (uint32_t i = 0; i < request->bo_handle_count; i++) {
++		struct gpu_buffer * b = buffer(handles[i]);
++		if (b != NULL) {
++			b->panfrostFence = seq;
++		}
++	}
++	if (request->out_sync != 0) {
++		fSyncobjs[request->out_sync - 1].fence = seq;
++		fSyncobjs[request->out_sync - 1].signaled = true;
++	}
++	fPanfrostLastFence = seq;
++	IOLockUnlock(gGPULock);
++	request->fence = seq;
++	ret = kIOReturnSuccess;
++
++out:
++	if (inSyncs != NULL) {
++		IODelete(inSyncs, uint32_t, request->in_sync_count);
++	}
++	if (handles != NULL) {
++		IODelete(handles, uint32_t, request->bo_handle_count);
++	}
++	return ret;
++}
++
++IOReturn
++HakiosGPUUserClient::panfrostWaitBO(struct panfrost_wait_bo * request)
++{
++	struct gpu_buffer * b;
++	uint64_t fence, timeoutMs;
++	uint8_t * flushKva = NULL;
++	uint64_t flushSz = 0;
++
++	if (!hakios_mali_ready()) {
++		return kIOReturnUnsupported;
++	}
++	IOLockLock(gGPULock);
++	b = buffer(request->handle);
++	if (b == NULL) {
++		IOLockUnlock(gGPULock);
++		return kIOReturnBadArgument;
++	}
++	fence = b->panfrostFence;
++	if ((b->surface != NULL || b->client || gGPUCached) && b->kernel != NULL) {
++		flushKva = b->kernel;
++		flushSz = b->flushSize != 0 ? b->flushSize : b->size;
++	}
++	IOLockUnlock(gGPULock);
++
++	timeoutMs = panfrostMsUntil(request->timeout_ns);
++	if (fence != 0 && !hakios_mali_wait_fence(fence, timeoutMs)) {
++		return timeoutMs == 0 ? kIOReturnBusy : kIOReturnTimeout;
++	}
++	if (flushKva != NULL && flushSz != 0) {
++		hakios_mali_to_memory(flushKva, flushSz);
++	}
++	return kIOReturnSuccess;
++}
++
++IOReturn
++HakiosGPUUserClient::panfrostSyncobjCreate(struct panfrost_syncobj_create * request)
++{
++	IOReturn ret = kIOReturnNoMemory;
++
++	IOLockLock(gGPULock);
++	for (uint32_t i = 0; i < MALI_SYNCOBJ_MAX; i++) {
++		if (!fSyncobjs[i].used) {
++			fSyncobjs[i].used = true;
++			fSyncobjs[i].signaled = (request->flags & MALI_SYNCOBJ_SIG_INIT) != 0;
++			fSyncobjs[i].fence = 0;
++			request->handle = i + 1;
++			ret = kIOReturnSuccess;
++			break;
++		}
++	}
++	IOLockUnlock(gGPULock);
++	return ret;
++}
++
++IOReturn
++HakiosGPUUserClient::panfrostSyncobjDestroy(const struct panfrost_syncobj_handle * request)
++{
++	IOReturn ret = kIOReturnBadArgument;
++
++	IOLockLock(gGPULock);
++	if (request->handle != 0 && request->handle <= MALI_SYNCOBJ_MAX && fSyncobjs[request->handle - 1].used) {
++		bzero(&fSyncobjs[request->handle - 1], sizeof(fSyncobjs[0]));
++		ret = kIOReturnSuccess;
++	}
++	IOLockUnlock(gGPULock);
++	return ret;
++}
++
++IOReturn
++HakiosGPUUserClient::panfrostSyncobjWait(struct panfrost_syncobj_wait * request)
++{
++	uint32_t handles[64];
++	uint64_t fences[64];
++	bool signaled[64];
++	bool waitAll = (request->flags & MALI_SYNCOBJ_WAIT_ALL) != 0;
++	uint64_t timeoutMs;
++
++	if (!hakios_mali_ready() || request->count_handles == 0 || request->count_handles > 64 ||
++	    request->handles == 0) {
++		return kIOReturnBadArgument;
++	}
++	if (copyin((user_addr_t) request->handles, handles, request->count_handles * sizeof(uint32_t)) != 0) {
++		return kIOReturnVMError;
++	}
++
++	IOLockLock(gGPULock);
++	for (uint32_t i = 0; i < request->count_handles; i++) {
++		uint32_t sh = handles[i];
++		if (sh == 0 || sh > MALI_SYNCOBJ_MAX || !fSyncobjs[sh - 1].used) {
++			IOLockUnlock(gGPULock);
++			return kIOReturnBadArgument;
++		}
++		signaled[i] = fSyncobjs[sh - 1].signaled;
++		fences[i] = fSyncobjs[sh - 1].fence;
++	}
++	IOLockUnlock(gGPULock);
++
++	timeoutMs = panfrostMsUntil(request->timeout_ns);
++	for (uint32_t i = 0; i < request->count_handles; i++) {
++		if (!signaled[i]) {
++			if (waitAll) {
++				return timeoutMs == 0 ? kIOReturnBusy : kIOReturnTimeout;
++			}
++			continue;
++		}
++		if (hakios_mali_wait_fence(fences[i], timeoutMs)) {
++			if (!waitAll) {
++				request->first_signaled = i;
++				return kIOReturnSuccess;
++			}
++		} else if (waitAll) {
++			return timeoutMs == 0 ? kIOReturnBusy : kIOReturnTimeout;
++		}
++	}
++	if (waitAll) {
++		request->first_signaled = 0;
++		return kIOReturnSuccess;
++	}
++	return timeoutMs == 0 ? kIOReturnBusy : kIOReturnTimeout;
++}
++
++IOReturn
++HakiosGPUUserClient::panfrostSyncobjReset(const struct panfrost_syncobj_array * request)
++{
++	uint32_t handles[64];
++
++	if (request->count_handles == 0 || request->count_handles > 64 || request->handles == 0) {
++		return kIOReturnBadArgument;
++	}
++	if (copyin((user_addr_t) request->handles, handles, request->count_handles * sizeof(uint32_t)) != 0) {
++		return kIOReturnVMError;
++	}
++	IOLockLock(gGPULock);
++	for (uint32_t i = 0; i < request->count_handles; i++) {
++		uint32_t sh = handles[i];
++		if (sh != 0 && sh <= MALI_SYNCOBJ_MAX && fSyncobjs[sh - 1].used) {
++			fSyncobjs[sh - 1].signaled = false;
++			fSyncobjs[sh - 1].fence = 0;
++		}
++	}
++	IOLockUnlock(gGPULock);
++	return kIOReturnSuccess;
++}
++
+ IOReturn
+ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments * args,
+     IOExternalMethodDispatch * dispatch, OSObject * target, void * reference)
+@@ -2092,6 +2684,18 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 		struct hakios_show show;
+ 		struct hakios_worked worked;
+ 		struct hakios_boot_progress progress;
++		struct panfrost_param panParam;
++		struct panfrost_create_bo panCreateBO;
++		struct panfrost_mmap_bo panMmapBO;
++		struct panfrost_submit panSubmit;
++		struct panfrost_wait_bo panWaitBO;
++		struct panfrost_madvise panMadvise;
++		struct panfrost_import_iosurface panImportSurface;
++		struct panfrost_syncobj_create panSyncCreate;
++		struct panfrost_syncobj_handle panSyncHandle;
++		struct panfrost_syncobj_wait panSyncWait;
++		struct panfrost_syncobj_array panSyncArray;
++		struct panfrost_test_report panReport;
+ 	} r;
+ 	size_t size = args->structureInputSize;
+ 	struct gpu_buffer * b;
+@@ -2106,7 +2710,7 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 		 * the client closed is refused under the lock, where a buffer would go into the table: newBuffer, gemNew) */
+ 		return kIOReturnNotOpen;
+ 	}
+-	if (!hakios_gpu_ready() && selector != kHakiosShow) {
++	if (!gpuReady() && selector != kHakiosShow) {
+ 		return kIOReturnNotReady;                       /* given back: the run is ending */
+ 	}
+ 	bzero(&r, sizeof(r));
+@@ -2239,6 +2843,54 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 	case kHakiosUserMemory:
+ 		ret = userBuffer(&r.user);
+ 		break;
++	case kPanfrostGetParam:
++		ret = hakios_mali_parameter(r.panParam.param, &r.panParam.value) ? kIOReturnSuccess : kIOReturnBadArgument;
++		break;
++	case kPanfrostCreateBO:
++		ret = panfrostCreateBO(&r.panCreateBO);
++		break;
++	case kPanfrostMmapBO:
++		ret = panfrostMmapBO(&r.panMmapBO);
++		break;
++	case kPanfrostDestroyBO:
++		IOLockLock(gGPULock);
++		b = buffer(r.close.handle);
++		if (b == NULL) {
++			ret = kIOReturnBadArgument;
++		} else {
++			freeBuffer(b);
++			reap();
++		}
++		IOLockUnlock(gGPULock);
++		break;
++	case kPanfrostSubmit:
++		ret = panfrostSubmit(&r.panSubmit);
++		break;
++	case kPanfrostWaitBO:
++		ret = panfrostWaitBO(&r.panWaitBO);
++		break;
++	case kPanfrostMadvise:
++		r.panMadvise.retained = 1;
++		break;
++	case kPanfrostImportIOSurface:
++		ret = panfrostImportIOSurface(&r.panImportSurface);
++		break;
++	case kPanfrostSyncobjCreate:
++		ret = panfrostSyncobjCreate(&r.panSyncCreate);
++		break;
++	case kPanfrostSyncobjDestroy:
++		ret = panfrostSyncobjDestroy(&r.panSyncHandle);
++		break;
++	case kPanfrostSyncobjWait:
++		ret = panfrostSyncobjWait(&r.panSyncWait);
++		break;
++	case kPanfrostSyncobjReset:
++		ret = panfrostSyncobjReset(&r.panSyncArray);
++		break;
++	case kPanfrostTestReport:
++		r.panReport.line[sizeof(r.panReport.line) - 1] = '\0';
++		hakios_mali_record_test(r.panReport.line);
++		break;
+ 	default:
+ 		if (gpuRefusalSaid()) {
+ 			IOLog("HakiosGPU: request %#x (%zu bytes) is not known here\n", selector, size);

@@ -1,0 +1,315 @@
+diff --git a/userland/userland/src/mali_test.c b/userland/userland/src/mali_test.c
+new file mode 100644
+--- /dev/null
++++ b/userland/userland/src/mali_test.c
+@@ -0,0 +1,310 @@
++/*
++ * mali_test: Stage C userland verification for Mali-G57 MP1 via HakiosGPU.
++ *
++ * Tests GET_PARAM, CREATE_BO, MMAP_BO, 2-job WRITE_VALUE chain (TIMESTAMP +
++ * IMMEDIATE_64) via SYNCOBJ_WAIT + WAIT_BO, zero-copy IOSurface import -> GPU
++ * direct writeback, and BO/syncobj teardown.
++ */
++#include <CoreFoundation/CoreFoundation.h>
++#include <IOKit/IOKitLib.h>
++#include <IOSurface/IOSurfaceRef.h>
++#include <mach/mach.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <string.h>
++#include <time.h>
++
++enum {
++	kPanfrostGetParam        = 0x100,
++	kPanfrostCreateBO        = 0x101,
++	kPanfrostMmapBO          = 0x102,
++	kPanfrostDestroyBO       = 0x103,
++	kPanfrostSubmit          = 0x104,
++	kPanfrostWaitBO          = 0x105,
++	kPanfrostMadvise         = 0x106,
++	kPanfrostImportIOSurface = 0x107,
++	kPanfrostSyncobjCreate   = 0x108,
++	kPanfrostSyncobjDestroy  = 0x109,
++	kPanfrostSyncobjWait     = 0x10a,
++	kPanfrostSyncobjReset    = 0x10b,
++	kPanfrostTestReport      = 0x10c,
++};
++
++enum {
++	PARAM_GPU_PROD_ID = 0,
++	PARAM_GPU_REVISION = 1,
++	PARAM_SHADER_PRESENT = 2,
++	PARAM_STACK_PRESENT = 5,
++	PARAM_THREAD_TLS_ALLOC = 39,
++	PARAM_AFBC_FEATURES = 40,
++};
++
++#define MALI_BO_NOEXEC          1u
++#define MALI_SYNCOBJ_WAIT_ALL   1u
++
++struct panfrost_param { uint32_t param, pad; uint64_t value; };
++struct panfrost_create_bo { uint32_t size, flags, handle, pad; uint64_t offset; };
++struct panfrost_mmap_bo { uint32_t handle, flags; uint64_t offset; };
++struct panfrost_destroy_bo { uint32_t handle, pad; };
++struct panfrost_submit {
++	uint64_t jc, in_syncs;
++	uint32_t in_sync_count, out_sync;
++	uint64_t bo_handles;
++	uint32_t bo_handle_count, requirements;
++	uint64_t fence;
++};
++struct panfrost_wait_bo { uint32_t handle, pad; int64_t timeout_ns; };
++struct panfrost_import_iosurface {
++	uint32_t surface_id, flags, handle, row_bytes;
++	uint64_t gpu_va, size;
++	uint32_t offset, width, height, pixel_format;
++};
++struct panfrost_syncobj_create { uint32_t flags, handle; };
++struct panfrost_syncobj_handle { uint32_t handle, pad; };
++struct panfrost_syncobj_wait {
++	uint64_t handles;
++	int64_t timeout_ns;
++	uint32_t count_handles, flags, first_signaled, pad;
++};
++struct panfrost_test_report { char line[256]; };
++
++static int checks, failed;
++
++#define CHECK(cond, ...) do { \
++	checks++; \
++	if (!(cond)) { \
++		failed++; \
++		printf("mali_test: FAIL: " __VA_ARGS__); \
++		printf("\n"); \
++	} \
++} while (0)
++
++static int64_t
++abs_timeout_ns(int64_t rel_ms)
++{
++	struct timespec ts;
++	clock_gettime(CLOCK_MONOTONIC, &ts);
++	return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec + rel_ms * 1000000LL;
++}
++
++static uint64_t
++get_param(io_connect_t conn, uint32_t id)
++{
++	struct panfrost_param req = { id, 0, 0 };
++	size_t out_sz = sizeof(req);
++	kern_return_t kr = IOConnectCallStructMethod(conn, kPanfrostGetParam,
++	    &req, sizeof(req), &req, &out_sz);
++	CHECK(kr == KERN_SUCCESS, "GET_PARAM(%u) kr=0x%x", id, kr);
++	return req.value;
++}
++
++static void
++encode_wv_job(volatile uint32_t *w, uint16_t index, uint64_t next_job,
++    uint64_t addr, uint32_t wv_type, uint64_t imm)
++{
++	for (uint32_t i = 0; i < 16; i++) {
++		w[i] = 0;
++	}
++	w[4] = ((uint32_t)index << 16) | ((2u << 1) | 1u); /* WRITE_VALUE=2 | is_64b */
++	w[6] = (uint32_t)(next_job & 0xffffffffull);
++	w[7] = (uint32_t)(next_job >> 32);
++	w[8] = (uint32_t)(addr & 0xffffffffull);
++	w[9] = (uint32_t)(addr >> 32);
++	w[10] = wv_type;
++	w[12] = (uint32_t)(imm & 0xffffffffull);
++	w[13] = (uint32_t)(imm >> 32);
++}
++
++static IOSurfaceRef
++make_bgra_surface(int width, int height)
++{
++	CFMutableDictionaryRef props = CFDictionaryCreateMutable(NULL, 0,
++	    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
++	int bpe = 4, fmt = 'BGRA';
++	CFNumberRef n;
++	IOSurfaceRef surf;
++
++	n = CFNumberCreate(NULL, kCFNumberIntType, &width);
++	CFDictionarySetValue(props, kIOSurfaceWidth, n); CFRelease(n);
++	n = CFNumberCreate(NULL, kCFNumberIntType, &height);
++	CFDictionarySetValue(props, kIOSurfaceHeight, n); CFRelease(n);
++	n = CFNumberCreate(NULL, kCFNumberIntType, &fmt);
++	CFDictionarySetValue(props, kIOSurfacePixelFormat, n); CFRelease(n);
++	n = CFNumberCreate(NULL, kCFNumberIntType, &bpe);
++	CFDictionarySetValue(props, kIOSurfaceBytesPerElement, n); CFRelease(n);
++	surf = IOSurfaceCreate(props);
++	CFRelease(props);
++	return surf;
++}
++
++int
++main(void)
++{
++	io_service_t svc = IOServiceGetMatchingService(0, IOServiceMatching("HakiosGPU"));
++	io_connect_t conn = 0;
++	kern_return_t kr;
++	char summary[256];
++
++	if (svc == 0) {
++		printf("mali_test: no HakiosGPU service\n");
++		return 1;
++	}
++	kr = IOServiceOpen(svc, mach_task_self(), 0, &conn);
++	IOObjectRelease(svc);
++	CHECK(kr == KERN_SUCCESS && conn != 0, "IOServiceOpen kr=0x%x", kr);
++	if (kr != KERN_SUCCESS || conn == 0) {
++		return 1;
++	}
++
++	uint64_t prod = get_param(conn, PARAM_GPU_PROD_ID);
++	uint64_t rev = get_param(conn, PARAM_GPU_REVISION);
++	uint64_t shdr = get_param(conn, PARAM_SHADER_PRESENT);
++	uint64_t tls = get_param(conn, PARAM_THREAD_TLS_ALLOC);
++	uint64_t afbc = get_param(conn, PARAM_AFBC_FEATURES);
++	uint64_t stack = get_param(conn, PARAM_STACK_PRESENT);
++
++	CHECK(prod == 0x9091, "GPU_PROD_ID=0x%llx", prod);
++	CHECK(rev == 0x0010, "GPU_REVISION=0x%llx", rev);
++	CHECK(shdr == 0x1, "SHADER_PRESENT=0x%llx", shdr);
++	printf("mali_test: params prod=0x%llx rev=0x%llx shdr=0x%llx tls=0x%llx afbc=0x%llx stk=0x%llx\n",
++	    prod, rev, shdr, tls, afbc, stack);
++
++	struct panfrost_create_bo desc_bo = { 16384, 0, 0, 0, 0 };
++	struct panfrost_create_bo tgt_bo = { 16384, MALI_BO_NOEXEC, 0, 0, 0 };
++	size_t sz = sizeof(desc_bo);
++
++	kr = IOConnectCallStructMethod(conn, kPanfrostCreateBO, &desc_bo, sizeof(desc_bo), &desc_bo, &sz);
++	CHECK(kr == KERN_SUCCESS && desc_bo.handle != 0 && desc_bo.offset != 0, "create desc kr=0x%x", kr);
++	sz = sizeof(tgt_bo);
++	kr = IOConnectCallStructMethod(conn, kPanfrostCreateBO, &tgt_bo, sizeof(tgt_bo), &tgt_bo, &sz);
++	CHECK(kr == KERN_SUCCESS && tgt_bo.handle != 0 && tgt_bo.offset != 0, "create target kr=0x%x", kr);
++
++	struct panfrost_mmap_bo desc_map = { desc_bo.handle, 0, 0 };
++	struct panfrost_mmap_bo tgt_map = { tgt_bo.handle, 0, 0 };
++	sz = sizeof(desc_map);
++	kr = IOConnectCallStructMethod(conn, kPanfrostMmapBO, &desc_map, sizeof(desc_map), &desc_map, &sz);
++	CHECK(kr == KERN_SUCCESS && desc_map.offset != 0, "mmap desc kr=0x%x", kr);
++	sz = sizeof(tgt_map);
++	kr = IOConnectCallStructMethod(conn, kPanfrostMmapBO, &tgt_map, sizeof(tgt_map), &tgt_map, &sz);
++	CHECK(kr == KERN_SUCCESS && tgt_map.offset != 0, "mmap target kr=0x%x", kr);
++
++	volatile uint32_t *desc_ptr = (volatile uint32_t *)(uintptr_t)desc_map.offset;
++	volatile uint64_t *tgt_ptr = (volatile uint64_t *)(uintptr_t)tgt_map.offset;
++	uint64_t ts_val = 0, imm_val = 0, surf_val = 0;
++
++	if (desc_ptr != NULL && tgt_ptr != NULL) {
++		tgt_ptr[0] = 0x1122334455667788ULL;
++		tgt_ptr[1] = 0xDEADBEEFCAFEBABEULL;
++		encode_wv_job(desc_ptr + 0, 1, desc_bo.offset + 0x40,
++		    tgt_bo.offset + 0x00, 2u /* TIMESTAMP */, 0ULL);
++		encode_wv_job(desc_ptr + 16, 2, 0ULL,
++		    tgt_bo.offset + 0x08, 7u /* IMMEDIATE_64 */, 0x123456789ABCDEF0ULL);
++		__asm__ volatile ("dsb sy" ::: "memory");
++
++		struct panfrost_syncobj_create sync_cr = { 0, 0 };
++		sz = sizeof(sync_cr);
++		kr = IOConnectCallStructMethod(conn, kPanfrostSyncobjCreate, &sync_cr, sizeof(sync_cr), &sync_cr, &sz);
++		CHECK(kr == KERN_SUCCESS && sync_cr.handle != 0, "syncobj create kr=0x%x", kr);
++
++		uint32_t handles[2] = { desc_bo.handle, tgt_bo.handle };
++		struct panfrost_submit sub = {
++			.jc = desc_bo.offset,
++			.in_syncs = 0,
++			.in_sync_count = 0,
++			.out_sync = sync_cr.handle,
++			.bo_handles = (uint64_t)(uintptr_t)handles,
++			.bo_handle_count = 2,
++			.requirements = 0, /* JS1 */
++			.fence = 0,
++		};
++		sz = sizeof(sub);
++		kr = IOConnectCallStructMethod(conn, kPanfrostSubmit, &sub, sizeof(sub), &sub, &sz);
++		CHECK(kr == KERN_SUCCESS && sub.fence != 0, "submit chain kr=0x%x fence=%llu", kr, sub.fence);
++
++		struct panfrost_syncobj_wait sw = {
++			.handles = (uint64_t)(uintptr_t)&sync_cr.handle,
++			.timeout_ns = abs_timeout_ns(1000),
++			.count_handles = 1,
++			.flags = MALI_SYNCOBJ_WAIT_ALL,
++		};
++		sz = sizeof(sw);
++		kr = IOConnectCallStructMethod(conn, kPanfrostSyncobjWait, &sw, sizeof(sw), &sw, &sz);
++		CHECK(kr == KERN_SUCCESS, "syncobj wait kr=0x%x", kr);
++
++		struct panfrost_wait_bo wb = { tgt_bo.handle, 0, abs_timeout_ns(1000) };
++		kr = IOConnectCallStructMethod(conn, kPanfrostWaitBO, &wb, sizeof(wb), NULL, NULL);
++		CHECK(kr == KERN_SUCCESS, "wait target BO kr=0x%x", kr);
++
++		ts_val = tgt_ptr[0];
++		imm_val = tgt_ptr[1];
++		CHECK(ts_val != 0 && ts_val != 0x1122334455667788ULL, "WV_TS=0x%llx", ts_val);
++		CHECK(imm_val == 0x123456789ABCDEF0ULL, "WV_IMM64=0x%llx", imm_val);
++
++		struct panfrost_syncobj_handle sh = { sync_cr.handle, 0 };
++		IOConnectCallStructMethod(conn, kPanfrostSyncobjDestroy, &sh, sizeof(sh), NULL, NULL);
++	}
++
++	/* Zero-copy IOSurface writeback test */
++	IOSurfaceRef surf = make_bgra_surface(64, 64);
++	CHECK(surf != NULL, "IOSurfaceCreate");
++	if (surf != NULL) {
++		uint32_t sid = IOSurfaceGetID(surf);
++		IOSurfaceLock(surf, 0, NULL);
++		*(volatile uint64_t *)IOSurfaceGetBaseAddress(surf) = 0x1111222233334444ULL;
++		IOSurfaceUnlock(surf, 0, NULL);
++
++		struct panfrost_import_iosurface imp = { .surface_id = sid };
++		sz = sizeof(imp);
++		kr = IOConnectCallStructMethod(conn, kPanfrostImportIOSurface, &imp, sizeof(imp), &imp, &sz);
++		CHECK(kr == KERN_SUCCESS && imp.handle != 0 && imp.gpu_va != 0,
++		    "import iosurface %u kr=0x%x", sid, kr);
++
++		if (kr == KERN_SUCCESS && desc_ptr != NULL) {
++			encode_wv_job(desc_ptr + 32, 3, 0ULL,
++			    imp.gpu_va + imp.offset, 7u /* IMMEDIATE_64 */, 0xCAFEBABE11223344ULL);
++			__asm__ volatile ("dsb sy" ::: "memory");
++
++			uint32_t handles2[2] = { desc_bo.handle, imp.handle };
++			struct panfrost_submit sub2 = {
++				.jc = desc_bo.offset + 0x80,
++				.bo_handles = (uint64_t)(uintptr_t)handles2,
++				.bo_handle_count = 2,
++				.requirements = 0,
++			};
++			sz = sizeof(sub2);
++			kr = IOConnectCallStructMethod(conn, kPanfrostSubmit, &sub2, sizeof(sub2), &sub2, &sz);
++			CHECK(kr == KERN_SUCCESS && sub2.fence != 0, "submit iosurface kr=0x%x", kr);
++
++			struct panfrost_wait_bo wb2 = { imp.handle, 0, abs_timeout_ns(1000) };
++			kr = IOConnectCallStructMethod(conn, kPanfrostWaitBO, &wb2, sizeof(wb2), NULL, NULL);
++			CHECK(kr == KERN_SUCCESS, "wait iosurface kr=0x%x", kr);
++
++			IOSurfaceLock(surf, kIOSurfaceLockReadOnly, NULL);
++			surf_val = *(volatile uint64_t *)IOSurfaceGetBaseAddress(surf);
++			IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, NULL);
++			CHECK(surf_val == 0xCAFEBABE11223344ULL, "IOSurface val=0x%llx", surf_val);
++
++			struct panfrost_destroy_bo d_imp = { imp.handle, 0 };
++			IOConnectCallStructMethod(conn, kPanfrostDestroyBO, &d_imp, sizeof(d_imp), NULL, NULL);
++		}
++		CFRelease(surf);
++	}
++
++	struct panfrost_destroy_bo d1 = { desc_bo.handle, 0 }, d2 = { tgt_bo.handle, 0 };
++	IOConnectCallStructMethod(conn, kPanfrostDestroyBO, &d1, sizeof(d1), NULL, NULL);
++	IOConnectCallStructMethod(conn, kPanfrostDestroyBO, &d2, sizeof(d2), NULL, NULL);
++
++	snprintf(summary, sizeof(summary),
++	    "mali_test %s (%d/%d) ts=0x%llx imm=0x%llx surf=0x%llx tls=0x%llx afbc=0x%llx",
++	    failed == 0 ? "PASS" : "FAIL", checks - failed, checks,
++	    ts_val, imm_val, surf_val, tls, afbc);
++	printf("%s\n", summary);
++
++	struct panfrost_test_report rep;
++	memset(&rep, 0, sizeof(rep));
++	snprintf(rep.line, sizeof(rep.line), "%s", summary);
++	IOConnectCallStructMethod(conn, kPanfrostTestReport, &rep, sizeof(rep), NULL, NULL);
++
++	IOServiceClose(conn);
++	return failed ? 1 : 0;
++}

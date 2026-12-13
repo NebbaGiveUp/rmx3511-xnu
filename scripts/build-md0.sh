@@ -81,6 +81,7 @@ PY
         echo "HakiOS RMX3511 Stage 6 SpringBoard ($(date +%Y-%m-%d_%H:%M))" > "$W/root/etc/motd"
         "${XNU_DYN[@]}" -framework CoreFoundation -o "$W/root/bin/svc_test" "$US/src/svc_test.c"
         "${XNU_DYN[@]}" -Wno-four-char-constants -framework CoreFoundation -framework IOSurface -o "$W/root/bin/surf_test" "$US/src/surf_test.c"
+        "${XNU_DYN[@]}" -Wno-four-char-constants -framework CoreFoundation -framework IOKit -framework IOSurface -o "$W/root/bin/mali_test" "$US/src/mali_test.c"
         "${XNU_DYN[@]}" -framework CoreFoundation -lMobileGestalt -o "$W/root/bin/mg_test" "$US/src/mg_test.c"
         "${XNU_DYN[@]}" -o "$W/root/bin/cpu_test" "$US/src/cpu_test.c"
         "${XNU_DYN[@]}" -o "$W/root/bin/thermald" "$US/src/thermald.c"
@@ -94,6 +95,7 @@ PY
         printf "%s\n" "/hakios/lib/libhakios.dylib backboardd containermanagerd containermanagerd_system" "/hakios/lib/libhakios-sb.dylib SpringBoard" > "$W/root/etc/inject.conf"
         cp "$US/rc.launchd" "$W/root/etc/rc"
         cp "$US/rc.jobs" "$W/root/etc/rc.jobs"
+        echo "/hakios/bin/mali_test" >> "$W/root/etc/rc.jobs"
         [ "${QUIET:-1}" = 1 ] && : > "$W/root/etc/quiet"
 
         ZONE=$(timedatectl show -p Timezone --value 2>/dev/null || readlink /etc/localtime 2>/dev/null | sed "s#.*/zoneinfo/##" || true); ZONE=${ZONE:-UTC}
