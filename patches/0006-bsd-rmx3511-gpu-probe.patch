@@ -20,14 +20,28 @@ diff --git a/bsd/dev/board/drivers.c b/bsd/dev/board/drivers.c
  	if (CONFIG_QCOM_RTC) {
  		hakios_rtc_init();  /* the PMIC's clock, read once for process 1: hw.rtc_seconds (rtc=0: not read) */
  	}
+diff --git a/bsd/dev/board/rmx3511_input.c b/bsd/dev/board/rmx3511_input.c
+--- a/bsd/dev/board/rmx3511_input.c
++++ b/bsd/dev/board/rmx3511_input.c
+@@ -396,6 +396,9 @@
+ 		if (b->streak >= 2 && b->candidate != b->reported) {
+ 			b->reported = b->candidate;
+ 			say("rmx3511-btn: %s %s\n", b->name, b->reported ? "down" : "up");
++			if (b->reported && b->name[0] == 'p') {
++				hakios_rmx3511_gpu_dump_cached();
++			}
+ 			hakios_touch_post(b->reported ? HAKIOS_BUTTON_DOWN : HAKIOS_BUTTON_UP,
+ 			    b->code, 0, 0);
+ 		}
 diff --git a/bsd/sys/board/input.h b/bsd/sys/board/input.h
 --- a/bsd/sys/board/input.h
 +++ b/bsd/sys/board/input.h
-@@ -73,6 +73,7 @@
+@@ -73,6 +73,8 @@
  void hakios_buttons_init(void);        /* boot-arg buttons=1: the phone's power and volume keys */
  void hakios_rmx3511_input_init(void);  /* RMX3511: buttons + NT36672C SPI3 touch */
  void hakios_rmx3511_input_quiesce(void);
 +void hakios_rmx3511_gpu_init(void);    /* RMX3511: Mali-G57 MP1 bring-up */
++void hakios_rmx3511_gpu_dump_cached(void);
  void hakios_ufs_init(void);           /* ufs=2 to xnuloader: the phone's storage, read only, through the loader (ufs_shared_pa=) */
  void hakios_ufs_report(const char *when); /* where reading the storage has spent its time so far */
  bool hakios_ufs_dev(dev_t dev);           /* one of the storage's devices */
@@ -35,7 +49,7 @@ diff --git a/bsd/dev/board/rmx3511_gpu.c b/bsd/dev/board/rmx3511_gpu.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/board/rmx3511_gpu.c
-@@ -0,0 +1,426 @@
+@@ -0,0 +1,467 @@
 +/*
 + * Realme C35 (RMX3511 / Unisoc T616 ums9230) ARM Mali-G57 MP1 (Valhall JM)
 + * Stage A bring-up driver:
@@ -175,6 +189,18 @@ new file mode 100644
 +static vm_offset_t v_gpu_dvfs;
 +static vm_offset_t v_mali;
 +
++static char rmx_gpu_cache[3][320];
++
++void
++hakios_rmx3511_gpu_dump_cached(void)
++{
++	for (uint32_t i = 0; i < 3U; i++) {
++		if (rmx_gpu_cache[i][0] != '\0') {
++			say("%s", rmx_gpu_cache[i]);
++		}
++	}
++}
++
 +static bool
 +rmx3511_board_active(void)
 +{
@@ -245,6 +271,9 @@ new file mode 100644
 +	    rd(v_pmu + PMU_PD_GPU_TOP_CFG_0), pwr, top_st, c0_st, waited);
 +
 +	if (top_st == PMU_PD_STATE_SHUTDOWN) {
++		(void)snprintf(rmx_gpu_cache[0], sizeof(rmx_gpu_cache[0]),
++		    "rmx3511-gpu: cached FAIL pmu_shutdown cfg0=0x%08x pwr=0x%08x rst0=0x%08x\n",
++		    rd(v_pmu + PMU_PD_GPU_TOP_CFG_0), pwr, rst0);
 +		say("rmx3511-gpu: PD_GPU_TOP remained in shutdown (0x7), aborting\n");
 +		return false;
 +	}
@@ -410,16 +439,21 @@ new file mode 100644
 +	gpu_id = rd(v_mali + MALI_GPU_ID);
 +	say("rmx3511-gpu: GPU_ID=0x%08x\n", gpu_id);
 +	if (gpu_id == 0 || gpu_id == 0xFFFFFFFFU) {
++		(void)snprintf(rmx_gpu_cache[0], sizeof(rmx_gpu_cache[0]),
++		    "rmx3511-gpu: cached FAIL bad GPU_ID=0x%08x pmu=0x%08x dvfs=0x%08x\n",
++		    gpu_id, rd(v_pmu + PMU_PWR_STATUS_DBG_4),
++		    rd(v_gpu_dvfs + GPU_DVFS_CGM_CFG_DBG));
 +		say("rmx3511-gpu: invalid GPU_ID, aborting\n");
 +		return;
 +	}
 +
-+	(void)mali_soft_reset();
++	bool rst_ok = mali_soft_reset();
 +	mali_dump_features();
 +
++	uint32_t coh_feat = rd(v_mali + MALI_COHERENCY_FEATURES);
 +	wr(v_mali + MALI_COHERENCY_ENABLE, MALI_COHERENCY_NONE);
-+	say("rmx3511-gpu: COHERENCY_ENABLE=0x%08x\n",
-+	    rd(v_mali + MALI_COHERENCY_ENABLE));
++	uint32_t coh_en = rd(v_mali + MALI_COHERENCY_ENABLE);
++	say("rmx3511-gpu: COHERENCY_ENABLE=0x%08x\n", coh_en);
 +
 +	l2_ok = mali_power_domain("L2", MALI_L2_PRESENT_LO, MALI_L2_PWRON_LO,
 +	    MALI_L2_READY_LO, MALI_L2_PWRTRANS_LO, &l2_ready);
@@ -428,10 +462,31 @@ new file mode 100644
 +	shader_ok = mali_power_domain("SHADER", MALI_SHADER_PRESENT_LO, MALI_SHADER_PWRON_LO,
 +	    MALI_SHADER_READY_LO, MALI_SHADER_PWRTRANS_LO, &shader_ready);
 +
++	uint32_t pwr_dbg4 = rd(v_pmu + PMU_PWR_STATUS_DBG_4);
++	uint32_t dvfs_dbg = rd(v_gpu_dvfs + GPU_DVFS_CGM_CFG_DBG);
++	const char *status = (rst_ok && l2_ok && tiler_ok && shader_ok) ? "ok" : "incomplete";
++
++	(void)snprintf(rmx_gpu_cache[0], sizeof(rmx_gpu_cache[0]),
++	    "rmx3511-gpu: cached probe=%s rst=%u GPU_ID=0x%08x pmu=0x%08x dvfs=0x%08x L2=%x TILER=%x SHADER=%x\n",
++	    status, (unsigned)rst_ok, gpu_id, pwr_dbg4, dvfs_dbg, l2_ready, tiler_ready, shader_ready);
++	(void)snprintf(rmx_gpu_cache[1], sizeof(rmx_gpu_cache[1]),
++	    "rmx3511-gpu: cached L2=0x%08x CORE=0x%08x TILER=0x%08x MEM=0x%08x MMU=0x%08x AS=0x%x JS=0x%x COH=%08x->%08x\n",
++	    rd(v_mali + MALI_L2_FEATURES), rd(v_mali + MALI_CORE_FEATURES),
++	    rd(v_mali + MALI_TILER_FEATURES), rd(v_mali + MALI_MEM_FEATURES),
++	    rd(v_mali + MALI_MMU_FEATURES), rd(v_mali + MALI_AS_PRESENT),
++	    rd(v_mali + MALI_JS_PRESENT), coh_feat, coh_en);
++	(void)snprintf(rmx_gpu_cache[2], sizeof(rmx_gpu_cache[2]),
++	    "rmx3511-gpu: cached FEAT=%08x/%08x THR=%u/%u/%u/%08x TEX=%08x/%08x/%08x/%08x JS0..2=%08x/%08x/%08x\n",
++	    rd(v_mali + MALI_GPU_FEATURES_LO), rd(v_mali + MALI_GPU_FEATURES_HI),
++	    rd(v_mali + MALI_THREAD_MAX_THREADS), rd(v_mali + MALI_THREAD_MAX_WORKGROUP),
++	    rd(v_mali + MALI_THREAD_MAX_BARRIER), rd(v_mali + MALI_THREAD_FEATURES),
++	    rd(v_mali + MALI_TEXTURE_FEATURES_0), rd(v_mali + MALI_TEXTURE_FEATURES_1),
++	    rd(v_mali + MALI_TEXTURE_FEATURES_2), rd(v_mali + MALI_TEXTURE_FEATURES_3),
++	    rd(v_mali + MALI_JS0_FEATURES), rd(v_mali + MALI_JS1_FEATURES),
++	    rd(v_mali + MALI_JS2_FEATURES));
++
 +	say("rmx3511-gpu: probe %s GPU_ID=0x%08x L2=0x%x TILER=0x%x SHADER=0x%x pwr_dbg4=0x%08x\n",
-+	    (l2_ok && tiler_ok && shader_ok) ? "ok" : "incomplete",
-+	    gpu_id, l2_ready, tiler_ready, shader_ready,
-+	    rd(v_pmu + PMU_PWR_STATUS_DBG_4));
++	    status, gpu_id, l2_ready, tiler_ready, shader_ready, pwr_dbg4);
 +}
 +
 +void
