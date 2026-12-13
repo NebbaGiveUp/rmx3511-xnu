@@ -73,10 +73,10 @@ index 3e45a22..c90221b 100644
  	hakios_display_quiesce();       /* the panel back on the firmware's framebuffer, the frame on it copied there (flipping) */
 diff --git a/bsd/dev/board/rmx3511_input.c b/bsd/dev/board/rmx3511_input.c
 new file mode 100644
-index 0000000..c37f834
+index 0000000..bec86e1
 --- /dev/null
 +++ b/bsd/dev/board/rmx3511_input.c
-@@ -0,0 +1,1066 @@
+@@ -0,0 +1,1132 @@
 +/*
 + * Realme C35 (RMX3511 / Unisoc T616 ums9230) hardware input driver:
 + *   1. Physical buttons (Power, Volume Up via PMIC sc2730 EIC on ADI;
@@ -172,9 +172,16 @@ index 0000000..c37f834
 +#define PMIC_EIC_PWR_BIT        BIT32(1) /* active LOW */
 +#define PMIC_EIC_VOLUP_BIT      BIT32(4) /* active HIGH */
 +
-+/* AP EIC async (touch INT pin 0x10 = 16 -> bank 2 = 0x641200a0, bit 0) */
-+#define EIC_ASYNC_PAGE_PA       0x64120000ULL
++/* AP EIC async (touch INT pin 0x10 = 16 -> bank 2 = 0x641000a0, bit 0) */
++#define EIC_ASYNC_PAGE_PA       0x64100000ULL
 +#define EIC_ASYNC_OFF           0x00a0U
++#define EIC_ASYNC_INTIE         0x00U
++#define EIC_ASYNC_INTRAW        0x04U
++#define EIC_ASYNC_INTMSK        0x08U
++#define EIC_ASYNC_INTCLR        0x0cU
++#define EIC_ASYNC_INTMODE       0x10U
++#define EIC_ASYNC_INTBOTH       0x14U
++#define EIC_ASYNC_INTPOL        0x18U
 +#define EIC_ASYNC_DATA          0x1cU
 +
 +/* AP APB / CLK / SPI3 (spi@20150000) */
@@ -492,7 +499,9 @@ index 0000000..c37f834
 +	val = (8U << SPI_CHNL_LEN_SHIFT) | SPI_NG_TX | SPI_CSN_MASK;
 +	wr(v_spi3 + SPI_CTL0, val);
 +	wr(v_spi3 + SPI_CTL2, rd(v_spi3 + SPI_CTL2) & ~BIT32(6)); /* DMA off */
++	wr(v_spi3 + SPI_CTL3, 0x208U);
 +	wr(v_spi3 + SPI_CTL5, 9U);
++	wr(v_spi3 + SPI_CTL6, 0x208U);
 +	wr(v_spi3 + SPI_CTL7, rd(v_spi3 + SPI_CTL7) & ~(BIT32(15) | (0x7U << 3)));
 +	wr(v_spi3 + SPI_INT_EN, 0U);
 +	wr(v_spi3 + SPI_INT_CLR, SPI_ALL_INT_CLR);
@@ -544,7 +553,7 @@ index 0000000..c37f834
 +	wr(v_spi3 + SPI_FIFO_RST, 0U);
 +	wr(v_spi3 + SPI_INT_CLR, SPI_ALL_INT_CLR);
 +
-+	ctl1 = (rd(v_spi3 + SPI_CTL1) & ~SPI_RTX_MD_MASK) | SPI_TX_MODE | SPI_DO_STAY_MASK;
++	ctl1 = (rd(v_spi3 + SPI_CTL1) & ~(SPI_RTX_MD_MASK | SPI_DO_STAY_MASK)) | SPI_TX_MODE | BIT32(14);
 +	if (rx != NULL) {
 +		ctl1 |= SPI_RX_MODE;
 +	}
@@ -784,6 +793,9 @@ index 0000000..c37f834
 +	return true;
 +}
 +
++static uint8_t nvt_fw_ver;
++static uint16_t nvt_fw_pid;
++
 +static bool
 +nvt_download_sram(const uint8_t *fw, size_t fw_sz)
 +{
@@ -910,8 +922,11 @@ index 0000000..c37f834
 +				info[0] = NVT_FWINFO_OFF;
 +				(void)nvt_set_page(NVT_EVENT_BUF_ADDR);
 +				(void)nvt_spi_read(info, 39U);
++				nvt_fw_ver = info[1];
++				nvt_fw_pid = (uint16_t)(info[35] | (info[36] << 8));
++				(void)nvt_set_page(NVT_EVENT_BUF_ADDR);
 +				say("rmx3511-touch: firmware running fw_ver=0x%02x pid=0x%04x (%u sections)\n",
-+				    info[1], (uint16_t)(info[35] | (info[36] << 8)), part_n);
++				    nvt_fw_ver, nvt_fw_pid, part_n);
 +				return true;
 +			}
 +			rmx_wait_ms(10U);
@@ -919,6 +934,23 @@ index 0000000..c37f834
 +		say("rmx3511-touch: firmware download retry %d timed out\n", retry + 1);
 +	}
 +	return false;
++}
++
++static void
++nvt_eic_init(void)
++{
++	vm_offset_t eic = v_eic_async + EIC_ASYNC_OFF;
++
++	/* Configure EIC async pin 16 (bank 2 bit 0) for falling-edge latch in INTRAW */
++	wr(eic + EIC_ASYNC_INTIE, rd(eic + EIC_ASYNC_INTIE) & ~BIT32(0));
++	wr(eic + EIC_ASYNC_INTMODE, rd(eic + EIC_ASYNC_INTMODE) | BIT32(0));
++	wr(eic + EIC_ASYNC_INTBOTH, rd(eic + EIC_ASYNC_INTBOTH) & ~BIT32(0));
++	wr(eic + EIC_ASYNC_INTPOL, rd(eic + EIC_ASYNC_INTPOL) & ~BIT32(0));
++	wr(eic + EIC_ASYNC_INTCLR, BIT32(0));
++	say("rmx3511-touch: eic641000a0 ie=0x%x raw=0x%x mode=0x%x pol=0x%x data=0x%x\n",
++	    rd(eic + EIC_ASYNC_INTIE), rd(eic + EIC_ASYNC_INTRAW),
++	    rd(eic + EIC_ASYNC_INTMODE), rd(eic + EIC_ASYNC_INTPOL),
++	    rd(eic + EIC_ASYNC_DATA));
 +}
 +
 +static void
@@ -940,6 +972,9 @@ index 0000000..c37f834
 +				say("rmx3511-touch: loaded %s (%zu bytes)\n", paths[i], fw_sz);
 +				touch_ready = nvt_download_sram(fw, fw_sz);
 +				kfree_data(fw, fw_sz);
++				if (touch_ready) {
++					nvt_eic_init();
++				}
 +				return;
 +			}
 +		}
@@ -950,6 +985,7 @@ index 0000000..c37f834
 +	(void)nvt_set_page(NVT_EVENT_BUF_ADDR);
 +	if (nvt_spi_read(rst, 2U) == 0 && (rst[1] & 0xf0U) == NVT_RESET_STATE_INIT) {
 +		touch_ready = true;
++		nvt_eic_init();
 +		say("rmx3511-touch: controller firmware already active (rst=0x%02x)\n", rst[1]);
 +	} else {
 +		say("rmx3511-touch: no novatek_tm_fw.bin in rootfs (/vendor/firmware/); touch standby\n");
@@ -967,6 +1003,9 @@ index 0000000..c37f834
 +
 +static uint32_t nvt_csum_errs;
 +static uint32_t nvt_spi_errs;
++static uint32_t nvt_idle_ticks;
++static bool nvt_eic_seen;
++static bool nvt_banner_logged;
 +
 +static void
 +touch_poll_step(void)
@@ -974,16 +1013,36 @@ index 0000000..c37f834
 +	uint8_t pkt[NVT_POINT_BYTES + 2U];
 +	uint32_t active_mask = 0;
 +	uint8_t sum = 0;
++	vm_offset_t eic = v_eic_async + EIC_ASYNC_OFF;
++	bool eic_edge = (rd(eic + EIC_ASYNC_INTRAW) & BIT32(0)) != 0U;
++	bool any_down = false;
 +
-+	/*
-+	 * Poll NVT_EVENT_BUF_ADDR directly at 125 Hz (~65 us SPI transfer):
-+	 * NT36672C drives INT as a brief edge pulse, so sampling EIC_ASYNC_DATA
-+	 * every 8 ms misses touches that occur between polling ticks.
-+	 */
++	for (uint32_t slot = 0; slot < NVT_MAX_FINGERS; slot++) {
++		if (nvt_fingers[slot].down) {
++			any_down = true;
++			break;
++		}
++	}
 +
++	if (eic_edge) {
++		wr(eic + EIC_ASYNC_INTCLR, BIT32(0));
++		nvt_eic_seen = true;
++		nvt_idle_ticks = 0;
++	} else {
++		nvt_idle_ticks++;
++		/* If EIC INTRAW is latching edges, avoid idle SPI reads; otherwise fall back safely */
++		uint32_t fallback = nvt_eic_seen ? (any_down ? 63U : 250U) : 4U;
++		if (nvt_idle_ticks < fallback) {
++			return;
++		}
++		nvt_idle_ticks = 0;
++	}
++
++	/* NVT_EVENT_BUF_ADDR page stays latched from init; only re-page on SPI read failure */
 +	memset(pkt, 0, sizeof(pkt));
 +	pkt[0] = (uint8_t)(NVT_EVENT_BUF_ADDR & 0x7fU);
-+	if (nvt_set_page(NVT_EVENT_BUF_ADDR) != 0 || nvt_spi_read(pkt, sizeof(pkt)) != 0) {
++	if (nvt_spi_read(pkt, sizeof(pkt)) != 0) {
++		(void)nvt_set_page(NVT_EVENT_BUF_ADDR);
 +		if (nvt_spi_errs < 8U) {
 +			nvt_spi_errs++;
 +			say("rmx3511-touch: spi read failed\n");
@@ -1033,10 +1092,17 @@ index 0000000..c37f834
 +			nvt_fingers[slot].down = true;
 +			nvt_fingers[slot].sx = sx;
 +			nvt_fingers[slot].sy = sy;
++			if (!nvt_banner_logged) {
++				nvt_banner_logged = true;
++				say("rmx3511-touch: state fw_ver=0x%02x pid=0x%04x eic_seen=%d edge=%d raw=0x%x\n",
++				    nvt_fw_ver, nvt_fw_pid, nvt_eic_seen, eic_edge,
++				    rd(eic + EIC_ASYNC_INTRAW));
++			}
 +			if (nvt_logged_events < 30U) {
 +				nvt_logged_events++;
-+				say("rmx3511-touch: down id=%u st=%u x=%u y=%u (%02x %02x %02x %02x)\n",
-+				    id, status, raw_x, raw_y, pkt[pos], pkt[pos + 1], pkt[pos + 2], pkt[pos + 3]);
++				say("rmx3511-touch: down id=%u st=%u x=%u y=%u (%02x %02x %02x %02x) edge=%d\n",
++				    id, status, raw_x, raw_y, pkt[pos], pkt[pos + 1], pkt[pos + 2], pkt[pos + 3],
++				    eic_edge);
 +			}
 +			hakios_touch_post(HAKIOS_TOUCH_DOWN, slot, sx, sy);
 +		} else if (nvt_fingers[slot].sx != sx || nvt_fingers[slot].sy != sy) {
