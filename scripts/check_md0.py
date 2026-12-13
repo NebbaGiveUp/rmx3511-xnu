@@ -7,7 +7,7 @@ import subprocess
 import sys
 
 PAGE_ALIGN = 0x4000
-MAX_SIZE = 16 * 1024 * 1024
+MAX_SIZE = 24 * 1024 * 1024
 MH_MAGIC_64 = 0xFEEDFACF
 LC_UNIXTHREAD = 0x5
 LC_MAIN = 0x80000028
@@ -57,7 +57,7 @@ def main() -> int:
     size = len(data)
     assert size > 0, "md0.apfs is empty"
     assert size % PAGE_ALIGN == 0, f"size {size:#x} is not a multiple of {PAGE_ALIGN:#x}"
-    assert size <= MAX_SIZE, f"size {size} exceeds 16 MiB ({MAX_SIZE})"
+    assert size <= MAX_SIZE, f"size {size} exceeds 24 MiB ({MAX_SIZE})"
     assert data[0x20:0x24] == b"NXSB", f"missing NXSB magic at 0x20: {data[0x20:0x24]!r}"
 
     sevenz = shutil.which("7z")

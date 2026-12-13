@@ -1,0 +1,88 @@
+--- a/meson.build
++++ b/meson.build
+@@ -299,6 +299,10 @@
+   if _glx == 'dri' or _egl.enabled() or (_glx == 'disabled' and _egl.allowed())
+     with_dri = true
+   endif
++elif with_gallium and host_machine.system() == 'darwin' and with_gallium_panfrost
++  if get_option('egl').allowed()
++    with_dri = true
++  endif
+ endif
+ 
+ with_any_broadcom = [
+@@ -1706,7 +1710,7 @@
+ endforeach
+ 
+ with_gallium_drisw_kms = false
+-if system_has_kms_drm
++if system_has_kms_drm or (host_machine.system() == 'darwin' and with_gallium_panfrost)
+   dep_libdrm = dependency(
+     'libdrm', version : '>=' + _drm_ver,
+     required : with_dri2 or with_dri or with_gbm
+--- a/src/loader/loader.c
++++ b/src/loader/loader.c
+@@ -88,6 +88,11 @@
+ loader_open_device(const char *device_name)
+ {
+    int fd;
++#ifdef HAVE_HAKIOS_DRM
++   if (device_name && strncmp(device_name, "/dev/dri/", 9) == 0) {
++      return hakios_drm_open_node(device_name);
++   }
++#endif
+ #ifdef O_CLOEXEC
+    fd = open(device_name, O_RDWR | O_CLOEXEC);
+    if (fd == -1 && errno == EINVAL)
+--- a/src/panfrost/lib/kmod/pan_kmod.h
++++ b/src/panfrost/lib/kmod/pan_kmod.h
+@@ -611,12 +611,19 @@
+    if (bo_offset + size > bo->size)
+       return MAP_FAILED;
+ 
++#ifdef HAVE_HAKIOS_DRM
++   (void)mmap_offset;
++   (void)prot;
++   (void)flags;
++   host_addr = hakios_drm_bo_mmap(bo->dev->fd, bo->handle, bo_offset, size);
++#else
+    mmap_offset = bo->dev->ops->bo_get_mmap_offset(bo);
+    if (mmap_offset < 0)
+       return MAP_FAILED;
+ 
+    host_addr = os_mmap(host_addr, size, prot, flags, bo->dev->fd,
+                        mmap_offset + bo_offset);
++#endif
+    if (host_addr == MAP_FAILED) {
+       mesa_loge("mmap(..., size=%zu, prot=%d, flags=0x%x) failed: %s",
+                 size, prot, flags, strerror(errno));
+--- a/src/gallium/drivers/panfrost/pan_bo.c
++++ b/src/gallium/drivers/panfrost/pan_bo.c
+@@ -355,10 +355,17 @@
+    if (!bo->ptr.cpu)
+       return;
+ 
++#ifdef HAVE_HAKIOS_DRM
++   if (hakios_drm_munmap((void *)(uintptr_t)bo->ptr.cpu, panfrost_bo_size(bo))) {
++      mesa_loge("hakios_drm_munmap failed: %s", strerror(errno));
++      abort();
++   }
++#else
+    if (os_munmap((void *)(uintptr_t)bo->ptr.cpu, panfrost_bo_size(bo))) {
+       mesa_loge("munmap failed: %s", strerror(errno));
+       abort();
+    }
++#endif
+ 
+    bo->ptr.cpu = NULL;
+ }
+--- a/src/gallium/drivers/panfrost/pan_disk_cache.c
++++ b/src/gallium/drivers/panfrost/pan_disk_cache.c
+@@ -161,7 +161,7 @@
+ panfrost_disk_cache_init(struct panfrost_screen *screen)
+ {
+-#ifdef ENABLE_SHADER_CACHE
++#if defined(ENABLE_SHADER_CACHE) && !defined(__APPLE__)
+    const char *renderer = screen->base.get_name(&screen->base);
+ 
+    const struct build_id_note *note =

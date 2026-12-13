@@ -90,12 +90,21 @@ PY
 
         "${XNU_DYN[@]}" -I"$US/src" -dynamiclib -install_name /hakios/lib/libhakios.dylib -framework CoreFoundation -framework IOKit -lobjc -o "$W/root/lib/libhakios.dylib" "$US/src/inject.c"
         "${XNU_DYN[@]}" -I"$US/src" -dynamiclib -install_name /hakios/lib/libhakios-sb.dylib -framework CoreFoundation -framework IOKit -lobjc -o "$W/root/lib/libhakios-sb.dylib" "$US/src/inject_sb.c"
+        MESA_OUT="$XNU_ROOT/xnu-12377-hakios-deps/build/mesa/out-panfrost/hakios"
+        if [ -d "$MESA_OUT/lib" ] && [ -x "$MESA_OUT/bin/gl_test" ]; then
+            cp -a "$MESA_OUT/lib/"lib*.dylib "$W/root/lib/"
+            cp -a "$MESA_OUT/bin/gl_test" "$W/root/bin/gl_test"
+            chmod 755 "$W/root/bin/gl_test"
+        fi
         chmod 755 "$W/root/lib/"*.dylib
 
         printf "%s\n" "/hakios/lib/libhakios.dylib backboardd containermanagerd containermanagerd_system" "/hakios/lib/libhakios-sb.dylib SpringBoard" > "$W/root/etc/inject.conf"
         cp "$US/rc.launchd" "$W/root/etc/rc"
         cp "$US/rc.jobs" "$W/root/etc/rc.jobs"
         echo "/hakios/bin/mali_test" >> "$W/root/etc/rc.jobs"
+        if [ -x "$W/root/bin/gl_test" ]; then
+            echo "/hakios/bin/gl_test" >> "$W/root/etc/rc.jobs"
+        fi
         [ "${QUIET:-1}" = 1 ] && : > "$W/root/etc/quiet"
 
         ZONE=$(timedatectl show -p Timezone --value 2>/dev/null || readlink /etc/localtime 2>/dev/null | sed "s#.*/zoneinfo/##" || true); ZONE=${ZONE:-UTC}
