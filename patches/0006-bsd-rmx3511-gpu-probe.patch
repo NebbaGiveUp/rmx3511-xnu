@@ -1011,7 +1011,7 @@ new file mode 100644
 +mali_recover_hw(const char *why)
 +{
 +	(void)snprintf(rmx_gpu_cache[5], sizeof(rmx_gpu_cache[5]),
-+	    "rmx3511-gpu: recover(%s) js0=0x%x(0x%08x%08x) js1=0x%x(0x%08x%08x) isr=0x%x/%x as0=0x%x(0x%08x%08x)\n",
++	    "rmx3511-gpu: recover(%s) js0=0x%x(0x%08x%08x) js1=0x%x(0x%08x%08x) isr=0x%x/%x/%x as0=0x%x(0x%08x%08x)\n",
 +	    why,
 +	    rd(v_mali + MALI_JS_REG(0, MALI_JS_STATUS)),
 +	    rd(v_mali + MALI_JS_REG(0, MALI_JS_HEAD_HI)),
@@ -1019,7 +1019,7 @@ new file mode 100644
 +	    rd(v_mali + MALI_JS_REG(1, MALI_JS_STATUS)),
 +	    rd(v_mali + MALI_JS_REG(1, MALI_JS_HEAD_HI)),
 +	    rd(v_mali + MALI_JS_REG(1, MALI_JS_HEAD_LO)),
-+	    isr_slot_err[1], isr_mmu_fault_st,
++	    isr_slot_err[0], isr_slot_err[1], isr_mmu_fault_st,
 +	    rd(v_mali + MALI_AS0_FAULTSTATUS),
 +	    rd(v_mali + MALI_AS0_FAULTADDR_HI),
 +	    rd(v_mali + MALI_AS0_FAULTADDR_LO));

@@ -1,5 +1,5 @@
 diff --git a/iokit/Kernel/BoardGPU.cpp b/iokit/Kernel/BoardGPU.cpp
-index 8f4aeb1..5c28c50 100644
+index 8f4aeb1..7e0935b 100644
 --- a/iokit/Kernel/BoardGPU.cpp
 +++ b/iokit/Kernel/BoardGPU.cpp
 @@ -74,12 +74,79 @@ static void gpuSayWhose(void);
@@ -451,7 +451,7 @@ index 8f4aeb1..5c28c50 100644
  		b->memory = memory;
  		b->kernel = s->kbase + PAGE_SIZE;
  		b->flushSize = size;
-@@ -2071,6 +2278,391 @@ HakiosGPUUserClient::clientMemoryForType(UInt32 type, IOOptionBits * options, IO
+@@ -2071,6 +2278,395 @@ HakiosGPUUserClient::clientMemoryForType(UInt32 type, IOOptionBits * options, IO
  	return ret;
  }
  
@@ -484,6 +484,7 @@ index 8f4aeb1..5c28c50 100644
 +	IOLockLock(gGPULock);
 +	b = buffer(gemReq.handle);
 +	if (b != NULL) {
++		request->size = (uint32_t) size;
 +		request->handle = gemReq.handle;
 +		request->offset = b->address;
 +	} else {
@@ -584,8 +585,7 @@ index 8f4aeb1..5c28c50 100644
 +{
 +	uint32_t * inSyncs = NULL;
 +	uint32_t * handles = NULL;
-+	uint64_t waitFences[64];
-+	uint32_t waitCount = 0;
++	uint64_t maxWaitFence = 0;
 +	bool fault = false;
 +	uint64_t seq = 0;
 +	IOReturn ret = kIOReturnBadArgument;
@@ -631,20 +631,10 @@ index 8f4aeb1..5c28c50 100644
 +			ret = kIOReturnBadArgument;
 +			goto out;
 +		}
-+		if (fSyncobjs[sh - 1].signaled && fSyncobjs[sh - 1].fence != 0) {
-+			waitFences[waitCount++] = fSyncobjs[sh - 1].fence;
++		if (fSyncobjs[sh - 1].signaled && fSyncobjs[sh - 1].fence > maxWaitFence) {
++			maxWaitFence = fSyncobjs[sh - 1].fence;
 +		}
 +	}
-+	IOLockUnlock(gGPULock);
-+
-+	for (uint32_t i = 0; i < waitCount; i++) {
-+		if (!hakios_mali_wait_fence(waitFences[i], GPU_PATIENCE_MS)) {
-+			ret = kIOReturnTimeout;
-+			goto out;
-+		}
-+	}
-+
-+	IOLockLock(gGPULock);
 +	for (uint32_t i = 0; i < request->bo_handle_count; i++) {
 +		struct gpu_buffer * b = buffer(handles[i]);
 +		if (b == NULL) {
@@ -652,8 +642,8 @@ index 8f4aeb1..5c28c50 100644
 +			ret = kIOReturnBadArgument;
 +			goto out;
 +		}
-+		if ((b->surface != NULL || b->client || gGPUCached) && b->kernel != NULL && b->flushSize != 0) {
-+			hakios_mali_to_memory(b->kernel, b->flushSize);
++		if (b->panfrostFence > maxWaitFence) {
++			maxWaitFence = b->panfrostFence;
 +		}
 +	}
 +	if (request->out_sync != 0 &&
@@ -661,6 +651,20 @@ index 8f4aeb1..5c28c50 100644
 +		IOLockUnlock(gGPULock);
 +		ret = kIOReturnBadArgument;
 +		goto out;
++	}
++	IOLockUnlock(gGPULock);
++
++	if (maxWaitFence != 0 && !hakios_mali_wait_fence(maxWaitFence, GPU_PATIENCE_MS)) {
++		ret = kIOReturnTimeout;
++		goto out;
++	}
++
++	IOLockLock(gGPULock);
++	for (uint32_t i = 0; i < request->bo_handle_count; i++) {
++		struct gpu_buffer * b = buffer(handles[i]);
++		if (b != NULL && (b->surface != NULL || b->client || gGPUCached) && b->kernel != NULL && b->flushSize != 0) {
++			hakios_mali_to_memory(b->kernel, b->flushSize);
++		}
 +	}
 +	IOLockUnlock(gGPULock);
 +
@@ -843,7 +847,7 @@ index 8f4aeb1..5c28c50 100644
  IOReturn
  HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments * args,
      IOExternalMethodDispatch * dispatch, OSObject * target, void * reference)
-@@ -2092,6 +2684,18 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+@@ -2092,6 +2688,18 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
  		struct hakios_show show;
  		struct hakios_worked worked;
  		struct hakios_boot_progress progress;
@@ -862,7 +866,7 @@ index 8f4aeb1..5c28c50 100644
  	} r;
  	size_t size = args->structureInputSize;
  	struct gpu_buffer * b;
-@@ -2106,7 +2710,7 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+@@ -2106,7 +2714,7 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
  		 * the client closed is refused under the lock, where a buffer would go into the table: newBuffer, gemNew) */
  		return kIOReturnNotOpen;
  	}
@@ -871,7 +875,7 @@ index 8f4aeb1..5c28c50 100644
  		return kIOReturnNotReady;                       /* given back: the run is ending */
  	}
  	bzero(&r, sizeof(r));
-@@ -2239,6 +2843,54 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+@@ -2239,6 +2847,54 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
  	case kHakiosUserMemory:
  		ret = userBuffer(&r.user);
  		break;

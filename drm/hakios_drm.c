@@ -870,6 +870,7 @@ drmIoctl(int fd, unsigned long request, void *arg)
 			.requirements = u->requirements,
 			.fence = 0,
 		};
+		__asm__ volatile("dsb sy" ::: "memory");
 		int r = call_struct(kPanfrostSubmit, &kreq, sizeof(kreq), &kreq, sizeof(kreq));
 		if (r == 0 && u->out_sync != 0) {
 			uint32_t first_bo = 0;
