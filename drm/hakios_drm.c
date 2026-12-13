@@ -175,6 +175,7 @@ struct syncobj_entry {
 	uint32_t handle;
 	uint32_t last_bo;
 	bool signaled;
+	bool imported;
 };
 
 struct shadow_fd_entry {
@@ -352,13 +353,14 @@ bo_untrack(uint32_t handle)
 }
 
 static void
-syncobj_record_bo_locked(uint32_t handle, uint32_t bo, bool signaled)
+syncobj_record_bo_locked(uint32_t handle, uint32_t bo, bool signaled, bool imported)
 {
 	int free_idx = -1;
 	for (int i = 0; i < HAKIOS_MAX_SYNCOBJS; i++) {
 		if (g_syncobjs[i].used && g_syncobjs[i].handle == handle) {
 			g_syncobjs[i].last_bo = bo;
 			g_syncobjs[i].signaled = signaled;
+			g_syncobjs[i].imported = imported;
 			return;
 		}
 		if (!g_syncobjs[i].used && free_idx < 0)
@@ -369,6 +371,7 @@ syncobj_record_bo_locked(uint32_t handle, uint32_t bo, bool signaled)
 		g_syncobjs[free_idx].handle = handle;
 		g_syncobjs[free_idx].last_bo = bo;
 		g_syncobjs[free_idx].signaled = signaled;
+		g_syncobjs[free_idx].imported = imported;
 	}
 }
 
@@ -819,10 +822,48 @@ drmIoctl(int fd, unsigned long request, void *arg)
 	case DRM_PANFROST_SUBMIT: {
 		struct u_panfrost_submit *u = (struct u_panfrost_submit *)arg;
 		if (!u) { errno = EINVAL; return -1; }
+		uint32_t native_syncs[64];
+		uint32_t native_cnt = 0;
+		uint64_t in_syncs_ptr = u->in_syncs;
+		uint32_t in_sync_cnt = u->in_sync_count;
+		if (in_sync_cnt > 0 && u->in_syncs != 0 && in_sync_cnt <= 64) {
+			const uint32_t *in_arr = (const uint32_t *)(uintptr_t)u->in_syncs;
+			bool any_imported = false;
+			for (uint32_t s = 0; s < in_sync_cnt; s++) {
+				uint32_t imp_bo = 0;
+				bool is_imp = false;
+				pthread_mutex_lock(&g_lock);
+				for (int i = 0; i < HAKIOS_MAX_SYNCOBJS; i++) {
+					if (g_syncobjs[i].used && g_syncobjs[i].handle == in_arr[s]) {
+						is_imp = g_syncobjs[i].imported;
+						imp_bo = g_syncobjs[i].last_bo;
+						break;
+					}
+				}
+				pthread_mutex_unlock(&g_lock);
+				if (is_imp) {
+					any_imported = true;
+					if (imp_bo != 0) {
+						struct k_panfrost_wait_bo w = {
+							.handle = imp_bo,
+							.pad = 0,
+							.timeout_ns = INT64_MAX,
+						};
+						call_struct(kPanfrostWaitBO, &w, sizeof(w), &w, sizeof(w));
+					}
+				} else {
+					native_syncs[native_cnt++] = in_arr[s];
+				}
+			}
+			if (any_imported) {
+				in_syncs_ptr = native_cnt ? (uint64_t)(uintptr_t)native_syncs : 0ULL;
+				in_sync_cnt = native_cnt;
+			}
+		}
 		struct k_panfrost_submit kreq = {
 			.jc = u->jc,
-			.in_syncs = u->in_syncs,
-			.in_sync_count = u->in_sync_count,
+			.in_syncs = in_syncs_ptr,
+			.in_sync_count = in_sync_cnt,
 			.out_sync = u->out_sync,
 			.bo_handles = u->bo_handles,
 			.bo_handle_count = u->bo_handle_count,
@@ -837,7 +878,7 @@ drmIoctl(int fd, unsigned long request, void *arg)
 				first_bo = handles[0];
 			}
 			pthread_mutex_lock(&g_lock);
-			syncobj_record_bo_locked(u->out_sync, first_bo, false);
+			syncobj_record_bo_locked(u->out_sync, first_bo, false, false);
 			pthread_mutex_unlock(&g_lock);
 		}
 		return r;
@@ -900,7 +941,7 @@ drmSyncobjCreate(int fd, uint32_t flags, uint32_t *handle)
 		return -errno;
 	*handle = kreq.handle;
 	pthread_mutex_lock(&g_lock);
-	syncobj_record_bo_locked(kreq.handle, 0, (flags & DRM_SYNCOBJ_CREATE_SIGNALED) != 0);
+	syncobj_record_bo_locked(kreq.handle, 0, (flags & DRM_SYNCOBJ_CREATE_SIGNALED) != 0, false);
 	pthread_mutex_unlock(&g_lock);
 	return 0;
 }
@@ -938,6 +979,7 @@ drmSyncobjReset(int fd, const uint32_t *handles, uint32_t handle_count)
 			if (g_syncobjs[i].used && g_syncobjs[i].handle == handles[j]) {
 				g_syncobjs[i].last_bo = 0;
 				g_syncobjs[i].signaled = false;
+				g_syncobjs[i].imported = false;
 			}
 		}
 	}
@@ -967,33 +1009,69 @@ drmSyncobjWait(int fd, uint32_t *handles, unsigned num_handles,
 	}
 
 	int64_t mach_timeout = monotonic_ns_to_mach_ns(timeout_nsec);
+	uint32_t native_handles[64];
+	uint32_t native_idx[64];
+	unsigned native_cnt = 0;
+	bool wait_all = (flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL) != 0;
+	int first_imp_signaled = -1;
 
-	/* If any handle carries a snapshotted BO from ImportSyncFile, wait on that BO too. */
 	for (unsigned h = 0; h < num_handles; h++) {
 		uint32_t snap_bo = 0;
+		bool is_imp = false;
+		bool imp_sig = false;
 		pthread_mutex_lock(&g_lock);
 		for (int i = 0; i < HAKIOS_MAX_SYNCOBJS; i++) {
 			if (g_syncobjs[i].used && g_syncobjs[i].handle == handles[h]) {
 				snap_bo = g_syncobjs[i].last_bo;
+				is_imp = g_syncobjs[i].imported;
+				imp_sig = g_syncobjs[i].signaled;
 				break;
 			}
 		}
 		pthread_mutex_unlock(&g_lock);
-		if (snap_bo != 0) {
-			struct k_panfrost_wait_bo w = {
-				.handle = snap_bo,
-				.pad = 0,
-				.timeout_ns = mach_timeout,
-			};
-			if (call_struct(kPanfrostWaitBO, &w, sizeof(w), &w, sizeof(w)) < 0)
-				return -errno;
+		if (is_imp) {
+			if (snap_bo != 0) {
+				struct k_panfrost_wait_bo w = {
+					.handle = snap_bo,
+					.pad = 0,
+					.timeout_ns = mach_timeout,
+				};
+				if (call_struct(kPanfrostWaitBO, &w, sizeof(w), &w, sizeof(w)) < 0) {
+					if (wait_all)
+						return -errno;
+					continue;
+				}
+			} else if (!imp_sig) {
+				if (wait_all) {
+					errno = ETIME;
+					return -ETIME;
+				}
+				continue;
+			}
+			if (first_imp_signaled < 0)
+				first_imp_signaled = (int)h;
+			if (!wait_all) {
+				if (first_signaled)
+					*first_signaled = (uint32_t)h;
+				return 0;
+			}
+		} else if (native_cnt < 64) {
+			native_handles[native_cnt] = handles[h];
+			native_idx[native_cnt] = h;
+			native_cnt++;
 		}
 	}
 
+	if (native_cnt == 0) {
+		if (first_signaled && first_imp_signaled >= 0)
+			*first_signaled = (uint32_t)first_imp_signaled;
+		return 0;
+	}
+
 	struct k_panfrost_syncobj_wait kreq = {
-		.handles = (uint64_t)(uintptr_t)handles,
+		.handles = (uint64_t)(uintptr_t)native_handles,
 		.timeout_ns = mach_timeout,
-		.count_handles = num_handles,
+		.count_handles = native_cnt,
 		.flags = flags,
 		.first_signaled = 0,
 		.pad = 0,
@@ -1004,7 +1082,7 @@ drmSyncobjWait(int fd, uint32_t *handles, unsigned num_handles,
 		return -errno;
 	}
 	if (first_signaled)
-		*first_signaled = kreq.first_signaled;
+		*first_signaled = kreq.first_signaled < native_cnt ? native_idx[kreq.first_signaled] : 0;
 	return 0;
 }
 
@@ -1075,7 +1153,7 @@ drmSyncobjImportSyncFile(int fd, uint32_t handle, int sync_file_fd)
 			break;
 		}
 	}
-	syncobj_record_bo_locked(handle, bo, signaled);
+	syncobj_record_bo_locked(handle, bo, signaled, true);
 	pthread_mutex_unlock(&g_lock);
 	return 0;
 }
