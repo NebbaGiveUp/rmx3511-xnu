@@ -70,7 +70,7 @@ diff --git a/bsd/dev/board/rmx3511_gpu.c b/bsd/dev/board/rmx3511_gpu.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/board/rmx3511_gpu.c
-@@ -0,0 +1,1300 @@
+@@ -0,0 +1,1296 @@
 +/*
 + * Realme C35 (RMX3511 / Unisoc T616 ums9230) ARM Mali-G57 MP1 (Valhall JM)
 + * kernel driver (Stages A, B, and C):
@@ -1282,14 +1282,13 @@ new file mode 100644
 +	mali_is_ready = true;
 +
 +	volatile uint32_t *d_null = (volatile uint32_t *)(desc.wc + 0x00U);
-+	volatile uint32_t *d_ts0 = (volatile uint32_t *)(desc.wc + 0x40U);
-+	volatile uint32_t *d_ts = (volatile uint32_t *)(desc.wc + 0x80U);
-+	volatile uint32_t *d_c1 = (volatile uint32_t *)(desc.wc + 0x100U);
-+	volatile uint32_t *d_c2 = (volatile uint32_t *)(desc.wc + 0x140U);
-+	volatile uint64_t *t_p0 = (volatile uint64_t *)(target.wc + 0x00U);
-+	volatile uint64_t *t_ts = (volatile uint64_t *)(target.wc + 0x40U);
-+	volatile uint64_t *t_c1 = (volatile uint64_t *)(target.wc + 0x80U);
-+	volatile uint64_t *t_c2 = (volatile uint64_t *)(target.wc + 0xc0U);
++	volatile uint32_t *d_t1 = (volatile uint32_t *)(desc.wc + 0x80U);   /* desc+0x80 -> tgt+0x40 */
++	volatile uint32_t *d_t2 = (volatile uint32_t *)(desc.wc + 0x100U);  /* desc+0x100 -> tgt+0x00 */
++	volatile uint32_t *d_t3 = (volatile uint32_t *)(desc.wc + 0x40U);   /* desc+0x40 -> tgt+0x40 */
++	volatile uint32_t *d_t4 = (volatile uint32_t *)(desc.wc + 0x180U);  /* desc+0x180 -> tgt+0x80 */
++	volatile uint64_t *t_00 = (volatile uint64_t *)(target.wc + 0x00U);
++	volatile uint64_t *t_40 = (volatile uint64_t *)(target.wc + 0x40U);
++	volatile uint64_t *t_80 = (volatile uint64_t *)(target.wc + 0x80U);
 +	bool fault = false;
 +
 +	mali_fill_desc(d_null, MALI_JOB_TYPE_NULL, 1U, 0ULL, 0U, 0ULL);
@@ -1297,43 +1296,40 @@ new file mode 100644
 +	bool ok1 = f1 != 0 && hakios_mali_wait_fence(f1, 100U);
 +	uint32_t null_exc = d_null[0];
 +
-+	*t_p0 = 0xDEADBEEFCAFEBABEULL;
-+	__asm__ volatile ("dsb sy" ::: "memory");
-+	__atomic_store_n(&isr_slot_err[1], 0U, __ATOMIC_SEQ_CST);
-+	mali_fill_desc(d_ts0, MALI_JOB_TYPE_WRITE_VALUE, 2U, MALI_TEST_TARGET_VA,
++	/* T1: control (desc+0x80 -> tgt+0x40), BEFORE any fault/reset */
++	*t_40 = 0x1122334455667788ULL;
++	mali_fill_desc(d_t1, MALI_JOB_TYPE_WRITE_VALUE, 2U, MALI_TEST_TARGET_VA + 0x40ULL,
 +	    MALI_WV_TYPE_SYSTEM_TIMESTAMP, 0ULL);
-+	uint64_t f2 = hakios_mali_submit(MALI_TEST_DESC_VA + 0x40ULL, 0U, &fault);
++	uint64_t f2 = hakios_mali_submit(MALI_TEST_DESC_VA + 0x80ULL, 0U, &fault);
 +	bool ok2 = f2 != 0 && hakios_mali_wait_fence(f2, 100U);
-+	uint64_t wvp0_after = *t_p0;
-+	uint32_t wv_err = __atomic_load_n(&isr_slot_err[1], __ATOMIC_SEQ_CST);
-+	uint32_t wv_exc = d_ts0[0];
++	uint64_t t1_val = *t_40;
 +
-+	*t_ts = 0x1122334455667788ULL;
-+	__asm__ volatile ("dsb sy" ::: "memory");
-+	mali_fill_desc(d_ts, MALI_JOB_TYPE_WRITE_VALUE, 3U, MALI_TEST_TARGET_VA + 0x40ULL,
++	/* T2: desc+0x100 -> tgt+0x00 */
++	*t_00 = 0xDEADBEEFCAFEBABEULL;
++	mali_fill_desc(d_t2, MALI_JOB_TYPE_WRITE_VALUE, 3U, MALI_TEST_TARGET_VA,
 +	    MALI_WV_TYPE_SYSTEM_TIMESTAMP, 0ULL);
-+	uint64_t f3 = hakios_mali_submit(MALI_TEST_DESC_VA + 0x80ULL, 0U, &fault);
++	uint64_t f3 = hakios_mali_submit(MALI_TEST_DESC_VA + 0x100ULL, 0U, &fault);
 +	bool ok3 = f3 != 0 && hakios_mali_wait_fence(f3, 100U);
-+	uint64_t wvts_after = *t_ts;
 +
-+	*t_c1 = 0xAAAAAAAAAAAAAAAAULL;
-+	*t_c2 = 0xBBBBBBBBBBBBBBBBULL;
-+	mali_fill_desc(d_c1, MALI_JOB_TYPE_WRITE_VALUE, 4U, MALI_TEST_TARGET_VA + 0x80ULL,
++	/* T3: desc+0x40 -> tgt+0x40 */
++	*t_40 = 0x2233445566778899ULL;
++	mali_fill_desc(d_t3, MALI_JOB_TYPE_WRITE_VALUE, 4U, MALI_TEST_TARGET_VA + 0x40ULL,
 +	    MALI_WV_TYPE_SYSTEM_TIMESTAMP, 0ULL);
-+	d_c1[6] = (uint32_t)((MALI_TEST_DESC_VA + 0x140ULL) & 0xFFFFFFFFULL);
-+	d_c1[7] = (uint32_t)((MALI_TEST_DESC_VA + 0x140ULL) >> 32);
-+	mali_fill_desc(d_c2, MALI_JOB_TYPE_WRITE_VALUE, 5U, MALI_TEST_TARGET_VA + 0xc0ULL,
-+	    MALI_WV_TYPE_SYSTEM_TIMESTAMP, 0ULL);
-+	__asm__ volatile ("dsb sy" ::: "memory");
-+	uint64_t f4 = hakios_mali_submit(MALI_TEST_DESC_VA + 0x100ULL, 0U, &fault);
++	uint64_t f4 = hakios_mali_submit(MALI_TEST_DESC_VA + 0x40ULL, 0U, &fault);
 +	bool ok4 = f4 != 0 && hakios_mali_wait_fence(f4, 100U);
++
++	/* T4: desc+0x180 -> tgt+0x80 */
++	*t_80 = 0x33445566778899AAULL;
++	mali_fill_desc(d_t4, MALI_JOB_TYPE_WRITE_VALUE, 5U, MALI_TEST_TARGET_VA + 0x80ULL,
++	    MALI_WV_TYPE_SYSTEM_TIMESTAMP, 0ULL);
++	uint64_t f5 = hakios_mali_submit(MALI_TEST_DESC_VA + 0x180ULL, 0U, &fault);
++	bool ok5 = f5 != 0 && hakios_mali_wait_fence(f5, 100U);
 +
 +	rmx_gpu_cache[5][0] = '\0'; /* only retain post-stageB faults */
 +	(void)snprintf(rmx_gpu_cache[3], sizeof(rmx_gpu_cache[3]),
-+	    "rmx3511-gpu: cached stageB AS0=active SPI92=%u NULL=%u(0x%x) WVP0=%u(e=0x%x/0x%x)->0x%llx WVTS=%u->0x%llx CH=%u(0x%llx,0x%llx) MMU=0x%x\n",
++	    "rmx3511-gpu: cached stageB AS0=active SPI92=%u NULL=%u(0x%x) T1=%u(0x%llx) T2=%u(0x%x) T3=%u(0x%x) T4=%u(0x%x) MMU=0x%x\n",
 +	    __atomic_load_n(&isr_irq_count, __ATOMIC_SEQ_CST), (unsigned)ok1, null_exc,
-+	    (unsigned)ok2, wv_err, wv_exc, wvp0_after, (unsigned)ok3, wvts_after,
-+	    (unsigned)ok4, *t_c1, *t_c2,
++	    (unsigned)ok2, t1_val, (unsigned)ok3, d_t2[0], (unsigned)ok4, d_t3[0], (unsigned)ok5, d_t4[0],
 +	    __atomic_load_n(&isr_mmu_seen, __ATOMIC_SEQ_CST));
 +	say("%s", rmx_gpu_cache[3]);
 +	return true;

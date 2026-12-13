@@ -211,13 +211,13 @@ new file mode 100644
 +	uint64_t ts_val = 0, cc_val = 0, surf_ts = 0, surf_cc = 0;
 +
 +	if (desc_ptr != NULL && tgt_ptr != NULL) {
-+		tgt_ptr[0] = 0x1122334455667788ULL;
-+		tgt_ptr[1] = 0xDEADBEEFCAFEBABEULL;
-+		/* 2-job chain: SYSTEM_TIMESTAMP (2) -> SYSTEM_TIMESTAMP (2) */
-+		encode_wv_job(desc_ptr + 0, 1, desc_bo.offset + 0x40,
-+		    tgt_bo.offset + 0x00, 2u /* TIMESTAMP */, 0ULL);
-+		encode_wv_job(desc_ptr + 16, 2, 0ULL,
-+		    tgt_bo.offset + 0x08, 2u /* TIMESTAMP */, 0ULL);
++		tgt_ptr[8] = 0x1122334455667788ULL;  /* +0x40 */
++		tgt_ptr[16] = 0xDEADBEEFCAFEBABEULL; /* +0x80 */
++		/* Chain two SYSTEM_TIMESTAMP jobs from +0x80 targeting +0x40 and +0x80 */
++		encode_wv_job(desc_ptr + 32, 1, desc_bo.offset + 0x100,
++		    tgt_bo.offset + 0x40, 2u /* TIMESTAMP */, 0ULL);
++		encode_wv_job(desc_ptr + 64, 2, 0ULL,
++		    tgt_bo.offset + 0x80, 2u /* TIMESTAMP */, 0ULL);
 +		__asm__ volatile ("dsb sy" ::: "memory");
 +
 +		struct panfrost_syncobj_create sync_cr = { 0, 0 };
@@ -227,7 +227,7 @@ new file mode 100644
 +
 +		uint32_t handles[2] = { desc_bo.handle, tgt_bo.handle };
 +		struct panfrost_submit sub1 = {
-+			.jc = desc_bo.offset,
++			.jc = desc_bo.offset + 0x80,
 +			.in_syncs = 0,
 +			.in_sync_count = 0,
 +			.out_sync = sync_cr.handle,
@@ -254,10 +254,10 @@ new file mode 100644
 +		kr = IOConnectCallStructMethod(conn, kPanfrostWaitBO, &wb, sizeof(wb), NULL, NULL);
 +		CHECK(kr == KERN_SUCCESS, "wait target BO kr=0x%x", kr);
 +
-+		ts_val = tgt_ptr[0];
-+		cc_val = tgt_ptr[1];
-+		CHECK(ts_val != 0 && ts_val != 0x1122334455667788ULL, "WV_TS=0x%llx", ts_val);
-+		CHECK(cc_val != 0 && cc_val != 0xDEADBEEFCAFEBABEULL, "WV_CC=0x%llx", cc_val);
++		ts_val = tgt_ptr[8];
++		cc_val = tgt_ptr[16];
++		CHECK(ts_val != 0 && ts_val != 0x1122334455667788ULL, "WV_TS1=0x%llx", ts_val);
++		CHECK(cc_val != 0 && cc_val != 0xDEADBEEFCAFEBABEULL, "WV_TS2=0x%llx", cc_val);
 +
 +		struct panfrost_syncobj_handle sh = { sync_cr.handle, 0 };
 +		IOConnectCallStructMethod(conn, kPanfrostSyncobjDestroy, &sh, sizeof(sh), NULL, NULL);
@@ -270,8 +270,8 @@ new file mode 100644
 +		uint32_t sid = IOSurfaceGetID(surf);
 +		IOSurfaceLock(surf, 0, NULL);
 +		volatile uint64_t *sp = (volatile uint64_t *)IOSurfaceGetBaseAddress(surf);
-+		sp[0] = 0x1111222233334444ULL;
-+		sp[1] = 0x5555666677778888ULL;
++		sp[8] = 0x1111222233334444ULL;
++		sp[16] = 0x5555666677778888ULL;
 +		IOSurfaceUnlock(surf, 0, NULL);
 +
 +		struct panfrost_import_iosurface imp = { .surface_id = sid };
@@ -282,14 +282,14 @@ new file mode 100644
 +
 +		if (kr == KERN_SUCCESS && desc_ptr != NULL) {
 +			uint32_t handles2[2] = { desc_bo.handle, imp.handle };
-+			encode_wv_job(desc_ptr + 32, 3, desc_bo.offset + 0xc0,
-+			    imp.gpu_va + imp.offset, 2u /* TIMESTAMP */, 0ULL);
-+			encode_wv_job(desc_ptr + 48, 4, 0ULL,
-+			    imp.gpu_va + imp.offset + 8, 2u /* TIMESTAMP */, 0ULL);
++			encode_wv_job(desc_ptr + 96, 3, desc_bo.offset + 0x200,
++			    imp.gpu_va + imp.offset + 0x40, 2u /* TIMESTAMP */, 0ULL);
++			encode_wv_job(desc_ptr + 128, 4, 0ULL,
++			    imp.gpu_va + imp.offset + 0x80, 2u /* TIMESTAMP */, 0ULL);
 +			__asm__ volatile ("dsb sy" ::: "memory");
 +
 +			struct panfrost_submit s_ts = {
-+				.jc = desc_bo.offset + 0x80,
++				.jc = desc_bo.offset + 0x180,
 +				.bo_handles = (uint64_t)(uintptr_t)handles2,
 +				.bo_handle_count = 2,
 +				.requirements = 0,
@@ -304,11 +304,11 @@ new file mode 100644
 +
 +			IOSurfaceLock(surf, kIOSurfaceLockReadOnly, NULL);
 +			sp = (volatile uint64_t *)IOSurfaceGetBaseAddress(surf);
-+			surf_ts = sp[0];
-+			surf_cc = sp[1];
++			surf_ts = sp[8];
++			surf_cc = sp[16];
 +			IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, NULL);
-+			CHECK(surf_ts != 0 && surf_ts != 0x1111222233334444ULL, "IOSurface ts=0x%llx", surf_ts);
-+			CHECK(surf_cc != 0 && surf_cc != 0x5555666677778888ULL, "IOSurface cc=0x%llx", surf_cc);
++			CHECK(surf_ts != 0 && surf_ts != 0x1111222233334444ULL, "IOSurface ts1=0x%llx", surf_ts);
++			CHECK(surf_cc != 0 && surf_cc != 0x5555666677778888ULL, "IOSurface ts2=0x%llx", surf_cc);
 +
 +			struct panfrost_destroy_bo d_imp = { imp.handle, 0 };
 +			IOConnectCallStructMethod(conn, kPanfrostDestroyBO, &d_imp, sizeof(d_imp), NULL, NULL);
@@ -316,8 +316,8 @@ new file mode 100644
 +		CFRelease(surf);
 +	}
 +
-+	uint32_t d0_exc = desc_ptr ? desc_ptr[0] : 0xdeadU;
-+	uint32_t d32_exc = desc_ptr ? desc_ptr[32] : 0xdeadU;
++	uint32_t d0_exc = desc_ptr ? desc_ptr[32] : 0xdeadU;
++	uint32_t d32_exc = desc_ptr ? desc_ptr[96] : 0xdeadU;
 +
 +	struct panfrost_destroy_bo d1 = { desc_bo.handle, 0 }, d2 = { tgt_bo.handle, 0 };
 +	IOConnectCallStructMethod(conn, kPanfrostDestroyBO, &d1, sizeof(d1), NULL, NULL);
