@@ -73,10 +73,10 @@ index 3e45a22..c90221b 100644
  	hakios_display_quiesce();       /* the panel back on the firmware's framebuffer, the frame on it copied there (flipping) */
 diff --git a/bsd/dev/board/rmx3511_input.c b/bsd/dev/board/rmx3511_input.c
 new file mode 100644
-index 0000000..286ff7b
+index 0000000..c37f834
 --- /dev/null
 +++ b/bsd/dev/board/rmx3511_input.c
-@@ -0,0 +1,1060 @@
+@@ -0,0 +1,1066 @@
 +/*
 + * Realme C35 (RMX3511 / Unisoc T616 ums9230) hardware input driver:
 + *   1. Physical buttons (Power, Volume Up via PMIC sc2730 EIC on ADI;
@@ -966,6 +966,7 @@ index 0000000..286ff7b
 +static uint32_t nvt_logged_events;
 +
 +static uint32_t nvt_csum_errs;
++static uint32_t nvt_spi_errs;
 +
 +static void
 +touch_poll_step(void)
@@ -983,6 +984,10 @@ index 0000000..286ff7b
 +	memset(pkt, 0, sizeof(pkt));
 +	pkt[0] = (uint8_t)(NVT_EVENT_BUF_ADDR & 0x7fU);
 +	if (nvt_set_page(NVT_EVENT_BUF_ADDR) != 0 || nvt_spi_read(pkt, sizeof(pkt)) != 0) {
++		if (nvt_spi_errs < 8U) {
++			nvt_spi_errs++;
++			say("rmx3511-touch: spi read failed\n");
++		}
 +		return;
 +	}
 +
@@ -996,9 +1001,10 @@ index 0000000..286ff7b
 +	if ((uint8_t)(-sum) != pkt[NVT_POINT_BYTES + 1U]) {
 +		if (nvt_csum_errs < 8U) {
 +			nvt_csum_errs++;
-+			say("rmx3511-touch: bad csum exp=%02x got=%02x pkt=%02x %02x %02x %02x %02x %02x\n",
++			say("rmx3511-touch: bad csum exp=%02x got=%02x pkt=%02x %02x %02x %02x %02x %02x | %02x %02x %02x %02x %02x %02x\n",
 +			    (uint8_t)(-sum), pkt[NVT_POINT_BYTES + 1U],
-+			    pkt[1], pkt[2], pkt[3], pkt[4], pkt[5], pkt[6]);
++			    pkt[1], pkt[2], pkt[3], pkt[4], pkt[5], pkt[6],
++			    pkt[7], pkt[8], pkt[9], pkt[10], pkt[11], pkt[12]);
 +		}
 +		return;
 +	}

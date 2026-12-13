@@ -133,7 +133,7 @@ PY
 
         for job in demo thermald; do cp "$US/launchd/$job.plist" "$W/root/LaunchDaemons/com.hakios.$job.plist"; done
         DARWIN_JOBS="com.apple.notifyd com.apple.cfprefsd.xpc.daemon com.apple.cfprefsd.xpc.daemon.system com.apple.logd com.apple.syslogd com.apple.distnoted.xpc.daemon com.apple.diagnosticd com.apple.fseventsd com.apple.containermanagerd com.apple.containermanagerd.system com.apple.runningboardd com.apple.backboardd com.apple.mobile.usermanagerd com.apple.mobilegestalt.xpc com.apple.lsd com.apple.powerd com.apple.analyticsd com.apple.logd_helper com.apple.iconservices.iconservicesagent com.apple.pluginkit.pkd com.apple.SpringBoard com.apple.wifid"
-        OSLOG="${OSLOG:-com.apple.backboardd}" python3 "$US/mkjobs.py" --rest "$IOS_DIR/rootfs" "$W/root/LaunchDaemons" $DARWIN_JOBS
+        OSLOG="${OSLOG-none}" python3 "$US/mkjobs.py" --rest "$IOS_DIR/rootfs" "$W/root/LaunchDaemons" $DARWIN_JOBS
 
         mkdir -p "$W/root/xpc"
         for f in extensions.plist extensions.plist.sig launchd.plist.sig; do
