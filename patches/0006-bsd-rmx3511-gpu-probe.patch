@@ -49,7 +49,7 @@ diff --git a/bsd/dev/board/rmx3511_gpu.c b/bsd/dev/board/rmx3511_gpu.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/board/rmx3511_gpu.c
-@@ -0,0 +1,467 @@
+@@ -0,0 +1,817 @@
 +/*
 + * Realme C35 (RMX3511 / Unisoc T616 ums9230) ARM Mali-G57 MP1 (Valhall JM)
 + * Stage A bring-up driver:
@@ -64,16 +64,27 @@ new file mode 100644
 + */
 +
 +#include <kern/clock.h>
++#include <kern/sched_prim.h>
++#include <kern/thread.h>
 +#include <libkern/libkern.h>
 +#include <mach/mach_types.h>
 +#include <machine/machine_routines.h>
 +#include <pexpert/device_tree.h>
 +#include <pexpert/pexpert.h>
 +#include <sys/board/input.h>
++#include <sys/param.h>
 +#include <sys/systm.h>
++#include <vm/vm_kern.h>
++#include <vm/vm_kern_xnu.h>
++#include <vm/memory_types.h>
 +
 +#include "kernel.h"
 +#include "log.h"
++
++extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge,
++    void (*handler)(void *context, uint32_t intid), void *context);
++extern void gic_v3_spi_mask(uint32_t intid);
++extern void gic_v3_spi_unmask(uint32_t intid);
 +
 +HAKIOS_DEFINE_SAY(ml_get_interrupts_enabled())
 +
@@ -180,8 +191,56 @@ new file mode 100644
 +#define MALI_COHERENCY_ENABLE           0x0304U
 +
 +#define MALI_CMD_SOFT_RESET             0x1U
++#define MALI_CMD_CYCLE_COUNT_START      0x5U
++#define MALI_CMD_CLEAN_INV_CACHES       0x8U
++
++#define MALI_IRQ_GPU_FAULT              BIT32(0)
++#define MALI_IRQ_MULTIPLE_GPU_FAULTS    BIT32(7)
 +#define MALI_IRQ_RESET_COMPLETED        BIT32(8)
++#define MALI_IRQ_CLEAN_CACHES_DONE      BIT32(17)
 +#define MALI_COHERENCY_NONE             0x1FU /* DT system-coherency = <31> */
++#define MALI_SPI_INTID                  92U   /* GIC SPI 60 (0x3c) + 32 */
++
++/* Job Manager registers (0x1000) & JS1 (0x1880) */
++#define MALI_JOB_IRQ_RAWSTAT            0x1000U
++#define MALI_JOB_IRQ_CLEAR              0x1004U
++#define MALI_JOB_IRQ_MASK               0x1008U
++#define MALI_JOB_IRQ_STATUS             0x100CU
++#define MALI_JS1_STATUS                 0x18A4U
++#define MALI_JS1_HEAD_NEXT_LO           0x18C0U
++#define MALI_JS1_HEAD_NEXT_HI           0x18C4U
++#define MALI_JS1_AFFINITY_NEXT_LO       0x18D0U
++#define MALI_JS1_AFFINITY_NEXT_HI       0x18D4U
++#define MALI_JS1_CONFIG_NEXT            0x18D8U
++#define MALI_JS1_COMMAND_NEXT           0x18E0U
++#define MALI_JS_CMD_START               0x1U
++#define MALI_JS_CFG_STAGEB              ((3U << 8) | (3U << 12) | (8U << 16))
++#define MALI_JOB_TYPE_NULL              1U
++#define MALI_JOB_TYPE_WRITE_VALUE       2U
++#define MALI_WV_TYPE_SYSTEM_TIMESTAMP   2U
++#define MALI_WV_TYPE_ZERO               3U
++
++/* MMU registers (0x2000) & AS0 (0x2400) */
++#define MALI_MMU_IRQ_RAWSTAT            0x2000U
++#define MALI_MMU_IRQ_CLEAR              0x2004U
++#define MALI_MMU_IRQ_MASK               0x2008U
++#define MALI_MMU_IRQ_STATUS             0x200CU
++#define MALI_AS0_TRANSTAB_LO            0x2400U
++#define MALI_AS0_TRANSTAB_HI            0x2404U
++#define MALI_AS0_MEMATTR_LO             0x2408U
++#define MALI_AS0_MEMATTR_HI             0x240CU
++#define MALI_AS0_COMMAND                0x2418U
++#define MALI_AS0_FAULTSTATUS            0x241CU
++#define MALI_AS0_FAULTADDR_LO           0x2420U
++#define MALI_AS0_FAULTADDR_HI           0x2424U
++#define MALI_AS0_STATUS                 0x2428U
++#define MALI_AS0_TRANSCFG_LO            0x2430U
++#define MALI_AS0_TRANSCFG_HI            0x2434U
++#define MALI_AS_CMD_UPDATE              0x1U
++#define MALI_AS_ACTIVE                  BIT32(0)
++
++#define MALI_TEST_DESC_VA               0x01000000ULL
++#define MALI_TEST_TARGET_VA             0x01004000ULL
 +
 +static vm_offset_t v_pmu;
 +static vm_offset_t v_aon;
@@ -189,12 +248,20 @@ new file mode 100644
 +static vm_offset_t v_gpu_dvfs;
 +static vm_offset_t v_mali;
 +
-+static char rmx_gpu_cache[3][320];
++static int mali_wait_event;
++static uint32_t isr_irq_count;
++static uint32_t isr_gpu_seen;
++static uint32_t isr_job_seen;
++static uint32_t isr_mmu_seen;
++static uint32_t isr_mmu_fault_st;
++static uint64_t isr_mmu_fault_addr;
++
++static char rmx_gpu_cache[4][320];
 +
 +void
 +hakios_rmx3511_gpu_dump_cached(void)
 +{
-+	for (uint32_t i = 0; i < 3U; i++) {
++	for (uint32_t i = 0; i < 4U; i++) {
 +		if (rmx_gpu_cache[i][0] != '\0') {
 +			say("%s", rmx_gpu_cache[i]);
 +		}
@@ -428,7 +495,7 @@ new file mode 100644
 +	return false;
 +}
 +
-+static void
++static bool
 +rmx_mali_probe(void)
 +{
 +	uint32_t gpu_id;
@@ -444,7 +511,7 @@ new file mode 100644
 +		    gpu_id, rd(v_pmu + PMU_PWR_STATUS_DBG_4),
 +		    rd(v_gpu_dvfs + GPU_DVFS_CGM_CFG_DBG));
 +		say("rmx3511-gpu: invalid GPU_ID, aborting\n");
-+		return;
++		return false;
 +	}
 +
 +	bool rst_ok = mali_soft_reset();
@@ -487,6 +554,287 @@ new file mode 100644
 +
 +	say("rmx3511-gpu: probe %s GPU_ID=0x%08x L2=0x%x TILER=0x%x SHADER=0x%x pwr_dbg4=0x%08x\n",
 +	    status, gpu_id, l2_ready, tiler_ready, shader_ready, pwr_dbg4);
++	return rst_ok && l2_ok && tiler_ok && shader_ok;
++}
++
++struct mali_dma_page {
++	vm_offset_t kva;
++	vm_offset_t wc;
++	uint64_t pa;
++};
++
++static bool
++mali_alloc_dma_page(struct mali_dma_page *out, const char *name)
++{
++	vm_offset_t kva = 0, wc;
++	uint64_t pa;
++
++	if (PAGE_SIZE != 0x4000U) {
++		say("rmx3511-gpu: unexpected PAGE_SIZE=0x%llx\n", (uint64_t)PAGE_SIZE);
++		return false;
++	}
++	if (kmem_alloc_contig(kernel_map, &kva, PAGE_SIZE, PAGE_MASK, 0, 0,
++	    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		say("rmx3511-gpu: kmem_alloc_contig failed for %s\n", name);
++		return false;
++	}
++	pa = kvtophys(kva);
++	/* Clean+invalidate zero-fill from cached kernel_map before writing via wcomb. */
++	FlushPoC_DcacheRegion(kva, PAGE_SIZE);
++	wc = ml_io_map_wcomb((vm_offset_t)pa, PAGE_SIZE);
++	if (wc == 0) {
++		say("rmx3511-gpu: ml_io_map_wcomb failed for %s (pa=0x%llx)\n", name, pa);
++		return false;
++	}
++	out->kva = kva;
++	out->wc = wc;
++	out->pa = pa;
++	return true;
++}
++
++static inline void
++mmu_map_16k_nc(volatile uint64_t *l3, uint32_t start_idx, uint64_t phys_base)
++{
++	/* AArch64 4 KB L3 page: AF(1<<10) | AP_RW(1<<6) | AttrIdx=1(NC, 1<<2) | PAGE(0x3) */
++	const uint64_t attrs = (1ULL << 10) | (1ULL << 6) | (1ULL << 2) | 0x3ULL;
++
++	for (uint32_t i = 0; i < 4U; i++) {
++		l3[start_idx + i] = ((phys_base + ((uint64_t)i * 0x1000ULL)) & ~0xFFFULL) | attrs;
++	}
++}
++
++static bool
++rmx_gpu_setup_as0(const struct mali_dma_page *pt, const struct mali_dma_page *desc,
++    const struct mali_dma_page *target)
++{
++	volatile uint64_t *pgd = (volatile uint64_t *)(pt->wc + 0x0000U);
++	volatile uint64_t *pud = (volatile uint64_t *)(pt->wc + 0x1000U);
++	volatile uint64_t *pmd = (volatile uint64_t *)(pt->wc + 0x2000U);
++	volatile uint64_t *pte = (volatile uint64_t *)(pt->wc + 0x3000U);
++	uint64_t pte_pa = pt->pa + 0x3000ULL;
++	uint64_t pmd_pa = pt->pa + 0x2000ULL;
++	uint64_t pud_pa = pt->pa + 0x1000ULL;
++	uint64_t transcfg;
++	uint32_t st = 0, waited = 0;
++
++	/* Map VA 0x01000000 (desc) and 0x01004000 (target): L0=0, L1=0, L2=8, L3=0..7 */
++	pgd[0] = (pud_pa & ~0xFFFULL) | 0x3ULL;
++	pud[0] = (pmd_pa & ~0xFFFULL) | 0x3ULL;
++	pmd[8] = (pte_pa & ~0xFFFULL) | 0x3ULL;
++	mmu_map_16k_nc(pte, 0U, desc->pa);
++	mmu_map_16k_nc(pte, 4U, target->pa);
++	__asm__ volatile ("dsb sy" ::: "memory");
++
++	for (uint32_t i = 0; i < 1000U; i++) {
++		if ((rd(v_mali + MALI_AS0_STATUS) & MALI_AS_ACTIVE) == 0) {
++			break;
++		}
++		spin_us(10U);
++	}
++
++	/*
++	 * AARCH64_4K mode: TRANSTAB holds raw 4 KB-aligned PGD PA (no legacy mode bits),
++	 * MEMATTR uses Attr0=0x8D (WB/WA) and Attr1=0x4C (NC), TRANSCFG uses mode 6 + PTW NC.
++	 */
++	wr(v_mali + MALI_AS0_TRANSTAB_LO, (uint32_t)(pt->pa & 0xFFFFFFFFULL));
++	wr(v_mali + MALI_AS0_TRANSTAB_HI, (uint32_t)(pt->pa >> 32));
++	wr(v_mali + MALI_AS0_MEMATTR_LO, 0x00004C8DU);
++	wr(v_mali + MALI_AS0_MEMATTR_HI, 0U);
++	transcfg = 6ULL | (7ULL << 6) | (1ULL << 24);
++	wr(v_mali + MALI_AS0_TRANSCFG_LO, (uint32_t)(transcfg & 0xFFFFFFFFULL));
++	wr(v_mali + MALI_AS0_TRANSCFG_HI, (uint32_t)(transcfg >> 32));
++	wr(v_mali + MALI_AS0_COMMAND, MALI_AS_CMD_UPDATE);
++
++	for (uint32_t i = 0; i < 1000U; i++) {
++		st = rd(v_mali + MALI_AS0_STATUS);
++		if ((st & MALI_AS_ACTIVE) == 0) {
++			break;
++		}
++		spin_us(10U);
++		waited += 10U;
++	}
++
++	say("rmx3511-gpu: AS0 pt=0x%llx tcfg=0x%08x st=0x%x (%uus)\n",
++	    pt->pa, rd(v_mali + MALI_AS0_TRANSCFG_LO), st, waited);
++	return (st & MALI_AS_ACTIVE) == 0;
++}
++
++static void
++rmx_mali_irq_handler(__unused void *context, uint32_t intid)
++{
++	uint32_t gpu_st = rd(v_mali + MALI_GPU_IRQ_STATUS);
++	uint32_t mmu_st = rd(v_mali + MALI_MMU_IRQ_STATUS);
++	uint32_t job_st = rd(v_mali + MALI_JOB_IRQ_STATUS);
++
++	if (mmu_st != 0) {
++		isr_mmu_fault_st = rd(v_mali + MALI_AS0_FAULTSTATUS);
++		isr_mmu_fault_addr = ((uint64_t)rd(v_mali + MALI_AS0_FAULTADDR_HI) << 32) |
++		    rd(v_mali + MALI_AS0_FAULTADDR_LO);
++		__atomic_fetch_or(&isr_mmu_seen, mmu_st, __ATOMIC_SEQ_CST);
++		wr(v_mali + MALI_MMU_IRQ_CLEAR, mmu_st);
++	}
++	if (gpu_st != 0) {
++		__atomic_fetch_or(&isr_gpu_seen, gpu_st, __ATOMIC_SEQ_CST);
++		wr(v_mali + MALI_GPU_IRQ_CLEAR, gpu_st);
++	}
++	if (job_st != 0) {
++		__atomic_fetch_or(&isr_job_seen, job_st, __ATOMIC_SEQ_CST);
++		wr(v_mali + MALI_JOB_IRQ_CLEAR, job_st);
++	}
++	if ((gpu_st | mmu_st | job_st) != 0) {
++		__atomic_fetch_add(&isr_irq_count, 1U, __ATOMIC_SEQ_CST);
++		thread_wakeup((event_t)&mali_wait_event);
++	} else {
++		gic_v3_spi_mask(intid);
++	}
++}
++
++static bool
++rmx_gpu_setup_irq(void)
++{
++	wr(v_mali + MALI_GPU_IRQ_CLEAR, 0xFFFFFFFFU);
++	wr(v_mali + MALI_MMU_IRQ_CLEAR, 0xFFFFFFFFU);
++	wr(v_mali + MALI_JOB_IRQ_CLEAR, 0xFFFFFFFFU);
++
++	if (gic_v3_spi_attach(MALI_SPI_INTID, false, rmx_mali_irq_handler, NULL) != KERN_SUCCESS) {
++		say("rmx3511-gpu: gic_v3_spi_attach(%u) failed\n", MALI_SPI_INTID);
++		return false;
++	}
++	wr(v_mali + MALI_JOB_IRQ_MASK, 0x00070007U);
++	wr(v_mali + MALI_MMU_IRQ_MASK, 0x00FF00FFU);
++	wr(v_mali + MALI_GPU_IRQ_MASK,
++	    MALI_IRQ_GPU_FAULT | MALI_IRQ_MULTIPLE_GPU_FAULTS | MALI_IRQ_CLEAN_CACHES_DONE);
++	gic_v3_spi_unmask(MALI_SPI_INTID);
++	return true;
++}
++
++static uint32_t
++mali_submit_js1(uint64_t desc_va, uint32_t timeout_ms)
++{
++	uint64_t at, deadline;
++	uint32_t seen;
++
++	__atomic_store_n(&isr_job_seen, 0U, __ATOMIC_SEQ_CST);
++	wr(v_mali + MALI_JOB_IRQ_CLEAR, BIT32(1) | BIT32(17));
++
++	wr(v_mali + MALI_JS1_HEAD_NEXT_LO, (uint32_t)(desc_va & 0xFFFFFFFFULL));
++	wr(v_mali + MALI_JS1_HEAD_NEXT_HI, (uint32_t)(desc_va >> 32));
++	wr(v_mali + MALI_JS1_AFFINITY_NEXT_LO, 0x1U);
++	wr(v_mali + MALI_JS1_AFFINITY_NEXT_HI, 0U);
++	wr(v_mali + MALI_JS1_CONFIG_NEXT, MALI_JS_CFG_STAGEB);
++	wr(v_mali + MALI_JS1_COMMAND_NEXT, MALI_JS_CMD_START);
++
++	nanoseconds_to_absolutetime((uint64_t)timeout_ms * 1000000ULL, &at);
++	deadline = mach_absolute_time() + at;
++	for (;;) {
++		assert_wait_deadline((event_t)&mali_wait_event, THREAD_UNINT, deadline);
++		seen = __atomic_load_n(&isr_job_seen, __ATOMIC_SEQ_CST);
++		if ((seen & (BIT32(1) | BIT32(17))) != 0) {
++			clear_wait(current_thread(), THREAD_AWAKENED);
++			return seen;
++		}
++		if (mach_absolute_time() >= deadline) {
++			clear_wait(current_thread(), THREAD_AWAKENED);
++			return rd(v_mali + MALI_JOB_IRQ_RAWSTAT);
++		}
++		if (thread_block(THREAD_CONTINUE_NULL) == THREAD_TIMED_OUT) {
++			seen = __atomic_load_n(&isr_job_seen, __ATOMIC_SEQ_CST);
++			return seen != 0 ? seen : rd(v_mali + MALI_JOB_IRQ_RAWSTAT);
++		}
++	}
++}
++
++static bool
++mali_clean_inv_caches(void)
++{
++	__atomic_store_n(&isr_gpu_seen, 0U, __ATOMIC_SEQ_CST);
++	wr(v_mali + MALI_GPU_IRQ_CLEAR, MALI_IRQ_CLEAN_CACHES_DONE);
++	wr(v_mali + MALI_GPU_COMMAND, MALI_CMD_CLEAN_INV_CACHES);
++	for (uint32_t i = 0; i < 2000U; i++) {
++		if ((__atomic_load_n(&isr_gpu_seen, __ATOMIC_SEQ_CST) & MALI_IRQ_CLEAN_CACHES_DONE) != 0 ||
++		    (rd(v_mali + MALI_GPU_IRQ_RAWSTAT) & MALI_IRQ_CLEAN_CACHES_DONE) != 0) {
++			wr(v_mali + MALI_GPU_IRQ_CLEAR, MALI_IRQ_CLEAN_CACHES_DONE);
++			return true;
++		}
++		spin_us(10U);
++	}
++	return false;
++}
++
++static void
++mali_fill_desc(volatile uint32_t *w, uint32_t job_type, uint16_t index,
++    uint64_t wv_addr, uint32_t wv_type)
++{
++	for (uint32_t i = 0; i < 16U; i++) {
++		w[i] = 0U;
++	}
++	/* 64-bit Valhall/Bifrost JM header: +0x10 bit0=is_64b, bits[7:1]=type, [31:16]=index */
++	w[4] = ((uint32_t)index << 16) | ((job_type << 1) | 1U);
++	if (job_type == MALI_JOB_TYPE_WRITE_VALUE) {
++		w[8] = (uint32_t)(wv_addr & 0xFFFFFFFFULL);
++		w[9] = (uint32_t)(wv_addr >> 32);
++		w[10] = wv_type;
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++static void
++rmx_gpu_selftest(void)
++{
++	struct mali_dma_page pt = { 0 }, desc = { 0 }, target = { 0 };
++
++	if (!mali_alloc_dma_page(&pt, "pt") ||
++	    !mali_alloc_dma_page(&desc, "desc") ||
++	    !mali_alloc_dma_page(&target, "target")) {
++		return;
++	}
++	bool as0_ok = rmx_gpu_setup_as0(&pt, &desc, &target);
++	bool irq_ok = rmx_gpu_setup_irq();
++	if (!as0_ok || !irq_ok) {
++		(void)snprintf(rmx_gpu_cache[3], sizeof(rmx_gpu_cache[3]),
++		    "rmx3511-gpu: cached stageB FAIL as0=%u irq=%u st=0x%x\n",
++		    (unsigned)as0_ok, (unsigned)irq_ok, rd(v_mali + MALI_AS0_STATUS));
++		return;
++	}
++
++	volatile uint32_t *d_null = (volatile uint32_t *)(desc.wc + 0x00U);
++	volatile uint32_t *d_wv0 = (volatile uint32_t *)(desc.wc + 0x40U);
++	volatile uint32_t *d_wvts = (volatile uint32_t *)(desc.wc + 0x80U);
++	volatile uint64_t *t_zero = (volatile uint64_t *)(target.wc + 0x00U);
++	volatile uint64_t *t_ts = (volatile uint64_t *)(target.wc + 0x40U);
++
++	/* Test 1: NULL job */
++	mali_fill_desc(d_null, MALI_JOB_TYPE_NULL, 1U, 0ULL, 0U);
++	uint32_t null_irq = mali_submit_js1(MALI_TEST_DESC_VA, 100U);
++	uint32_t null_exc = d_null[0];
++	uint32_t null_js = rd(v_mali + MALI_JS1_STATUS);
++
++	/* Test 2: WRITE_VALUE_ZERO (0xDEADBEEFCAFEBABE -> 0x0) */
++	*t_zero = 0xDEADBEEFCAFEBABEULL;
++	__asm__ volatile ("dsb sy" ::: "memory");
++	mali_fill_desc(d_wv0, MALI_JOB_TYPE_WRITE_VALUE, 2U, MALI_TEST_TARGET_VA, MALI_WV_TYPE_ZERO);
++	uint32_t wv0_irq = mali_submit_js1(MALI_TEST_DESC_VA + 0x40ULL, 100U);
++	bool inv0_ok = mali_clean_inv_caches();
++	uint64_t wv0_after = *t_zero;
++
++	/* Test 3: WRITE_VALUE_SYSTEM_TIMESTAMP */
++	wr(v_mali + MALI_GPU_COMMAND, MALI_CMD_CYCLE_COUNT_START);
++	*t_ts = 0x1122334455667788ULL;
++	__asm__ volatile ("dsb sy" ::: "memory");
++	mali_fill_desc(d_wvts, MALI_JOB_TYPE_WRITE_VALUE, 3U, MALI_TEST_TARGET_VA + 0x40ULL,
++	    MALI_WV_TYPE_SYSTEM_TIMESTAMP);
++	uint32_t wvts_irq = mali_submit_js1(MALI_TEST_DESC_VA + 0x80ULL, 100U);
++	bool inv1_ok = mali_clean_inv_caches();
++	uint64_t wvts_after = *t_ts;
++
++	uint32_t irq_cnt = __atomic_load_n(&isr_irq_count, __ATOMIC_SEQ_CST);
++	uint32_t mmu_seen = __atomic_load_n(&isr_mmu_seen, __ATOMIC_SEQ_CST);
++
++	(void)snprintf(rmx_gpu_cache[3], sizeof(rmx_gpu_cache[3]),
++	    "rmx3511-gpu: cached stageB AS0=active SPI92=%u NULL=0x%x/0x%x(js=0x%x) WV0=0x%x/%u->0x%llx WVTS=0x%x/%u->0x%llx MMU=0x%x(st=0x%x,addr=0x%llx)\n",
++	    irq_cnt, null_irq, null_exc, null_js, wv0_irq, (unsigned)inv0_ok, wv0_after,
++	    wvts_irq, (unsigned)inv1_ok, wvts_after, mmu_seen, isr_mmu_fault_st, isr_mmu_fault_addr);
++	say("%s", rmx_gpu_cache[3]);
 +}
 +
 +void
@@ -515,5 +863,7 @@ new file mode 100644
 +		return;
 +	}
 +	rmx_gpu_clock_on();
-+	rmx_mali_probe();
++	if (rmx_mali_probe()) {
++		rmx_gpu_selftest();
++	}
 +}
