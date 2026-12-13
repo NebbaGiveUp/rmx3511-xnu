@@ -318,6 +318,9 @@ new file mode 100644
 +static LCK_MTX_DECLARE(mali_cache_lock, &mali_lck_grp);
 +
 +static char rmx_gpu_cache[6][320];
++static volatile uint32_t mali_sub_cnt[2];
++static volatile uint32_t mali_done_cnt[2];
++static volatile uint32_t mali_fail_cnt[2];
 +
 +void
 +hakios_rmx3511_gpu_dump_cached(void)
@@ -336,6 +339,18 @@ new file mode 100644
 +		(void)snprintf(rmx_gpu_cache[4], sizeof(rmx_gpu_cache[4]),
 +		    "rmx3511-gpu: %s\n", line);
 +		say("%s", rmx_gpu_cache[4]);
++		if (rmx_gpu_cache[5][0] == '\0') {
++			(void)snprintf(rmx_gpu_cache[5], sizeof(rmx_gpu_cache[5]),
++			    "rmx3511-gpu: stats sub=%u/%u done=%u/%u fail=%u/%u err=0x%x/0x%x mmu=0x%x\n",
++			    __atomic_load_n(&mali_sub_cnt[0], __ATOMIC_SEQ_CST),
++			    __atomic_load_n(&mali_sub_cnt[1], __ATOMIC_SEQ_CST),
++			    __atomic_load_n(&mali_done_cnt[0], __ATOMIC_SEQ_CST),
++			    __atomic_load_n(&mali_done_cnt[1], __ATOMIC_SEQ_CST),
++			    __atomic_load_n(&mali_fail_cnt[0], __ATOMIC_SEQ_CST),
++			    __atomic_load_n(&mali_fail_cnt[1], __ATOMIC_SEQ_CST),
++			    isr_slot_err[0], isr_slot_err[1], isr_mmu_fault_st);
++			say("%s", rmx_gpu_cache[5]);
++		}
 +	}
 +}
 +
@@ -958,7 +973,11 @@ new file mode 100644
 +			if ((job_st & bits) != 0) {
 +				__atomic_store_n(&boot_job_seen[s],
 +				    boot_job_seen[s] | (job_st & bits), __ATOMIC_SEQ_CST);
++				if ((job_st & BIT32(s)) != 0) {
++					__atomic_fetch_add(&mali_done_cnt[s], 1U, __ATOMIC_SEQ_CST);
++				}
 +				if ((job_st & BIT32(s + 16U)) != 0) {
++					__atomic_fetch_add(&mali_fail_cnt[s], 1U, __ATOMIC_SEQ_CST);
 +					isr_slot_err[s] = rd(v_mali + MALI_JS_REG(s, MALI_JS_STATUS));
 +					__atomic_store_n(&mali_needs_reset, true, __ATOMIC_SEQ_CST);
 +				}
@@ -1150,6 +1169,7 @@ new file mode 100644
 +		return 0ULL;
 +	}
 +
++	__atomic_fetch_add(&mali_sub_cnt[slot], 1U, __ATOMIC_SEQ_CST);
 +	__atomic_store_n(&boot_job_seen[slot], 0U, __ATOMIC_SEQ_CST);
 +	seq = __atomic_add_fetch(&mali_next_fence, 1ULL, __ATOMIC_SEQ_CST);
 +	__atomic_store_n(&slot_pending_fence[slot], seq, __ATOMIC_SEQ_CST);

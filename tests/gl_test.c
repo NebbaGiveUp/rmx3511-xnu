@@ -236,9 +236,13 @@ main(int argc, char **argv)
 		-0.8f, -0.8f,  0.0f, 1.0f, 0.0f, 1.0f,
 		 0.8f, -0.8f,  0.0f, 0.0f, 1.0f, 1.0f,
 	};
-	glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 6 * sizeof(GLfloat), verts);
+	GLuint vbo = 0;
+	glGenBuffers(1, &vbo);
+	glBindBuffer(GL_ARRAY_BUFFER, vbo);
+	glBufferData(GL_ARRAY_BUFFER, sizeof(verts), verts, GL_STATIC_DRAW);
+	glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 6 * sizeof(GLfloat), (const void *)0);
 	glEnableVertexAttribArray(0);
-	glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, 6 * sizeof(GLfloat), verts + 2);
+	glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, 6 * sizeof(GLfloat), (const void *)(2 * sizeof(GLfloat)));
 	glEnableVertexAttribArray(1);
 
 	glDrawArrays(GL_TRIANGLES, 0, 3);
@@ -253,6 +257,13 @@ main(int argc, char **argv)
 	}
 	glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, px);
 
+	uint32_t nonbg = 0;
+	for (int i = 0; i < W * H; i++) {
+		const uint8_t *p = &px[i * 4];
+		if (abs_diff(p[0], 16) > 2 || abs_diff(p[1], 32) > 2 || abs_diff(p[2], 48) > 2)
+			nonbg++;
+	}
+
 	const uint8_t *bg = &px[(4 * W + 4) * 4];
 	const uint8_t *mid = &px[(128 * W + 128) * 4];
 	const uint8_t *top = &px[(200 * W + 128) * 4];
@@ -264,8 +275,8 @@ main(int argc, char **argv)
 
 	if (gl_err == GL_NO_ERROR && bg_ok && mid_ok && top_ok) {
 		snprintf(msg, sizeof(msg),
-		         "gl_test PASS renderer='%s' ver='%s' bg=%02x%02x%02x%02x mid=%02x%02x%02x top=%02x%02x%02x",
-		         renderer, version ? version : "?",
+		         "gl_test PASS renderer='%s' ver='%s' nonbg=%u bg=%02x%02x%02x%02x mid=%02x%02x%02x top=%02x%02x%02x",
+		         renderer, version ? version : "?", nonbg,
 		         bg[0], bg[1], bg[2], bg[3],
 		         mid[0], mid[1], mid[2],
 		         top[0], top[1], top[2]);
@@ -273,8 +284,8 @@ main(int argc, char **argv)
 		report_to_ramoops(msg);
 	} else {
 		snprintf(msg, sizeof(msg),
-		         "gl_test FAIL err=0x%x bg=%02x%02x%02x%02x mid=%02x%02x%02x top=%02x%02x%02x",
-		         gl_err,
+		         "gl_test FAIL err=0x%x nonbg=%u bg=%02x%02x%02x%02x mid=%02x%02x%02x top=%02x%02x%02x",
+		         gl_err, nonbg,
 		         bg[0], bg[1], bg[2], bg[3],
 		         mid[0], mid[1], mid[2],
 		         top[0], top[1], top[2]);
@@ -283,6 +294,7 @@ main(int argc, char **argv)
 		free(px);
 		return 1;
 	}
+	glDeleteBuffers(1, &vbo);
 
 	free(px);
 	glDeleteProgram(prog);
