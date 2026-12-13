@@ -1,0 +1,224 @@
+Getting iOS 16.5 `SpringBoard`, `backboardd`, apps, and touch running on bare-metal XNU on `RMX3511` is a major milestone—and the GPU hardware is favorable for a custom bring-up: **Mali-G57 MP1 (`0x9091`, Valhall Gen 1, `r0p1`)** uses ARM's classic **Job Manager (JM)** interface (`JS0–JS2`, built-in MMU, no MCU firmware blob, no CSF ring scheduler) rather than Valhall v10+ CSF. Even better, Mesa's **Panfrost** driver compiles Valhall shaders with its own small NIR backend and needs **no LLVM**, keeping the userland library small enough to live cleanly inside `md0.apfs` / `boot_a` without touching `my_preload` or `userdata`.
+
+Two architectural constraints shape the entire plan and must be designed in from Day 1:
+
+* **16 KB XNU pages vs. 4 KB Mali MMU pages:** XNU runs native 16 KB pages, while Mali-G57's AArch64 Stage-1 MMU uses 4 KB page-table granules. Every 16 KB XNU physical page maps cleanly as 4 contiguous 4 KB L3 PTEs, and all userland BO sizes/mmaps should stay 16 KB-aligned.
+* **No hardware IO-coherency & no `OSMesa` path for Panfrost:** `ums9230` does not wire Mali into an ACE-coherent interconnect, so GPU page tables and CPU/GPU shared BOs require explicit cache maintenance (`dc civac` / `VM_WIMG_WCOMB`) plus Mali L2 flushes. In userland, Mesa's `osmesa` frontend hardcodes software rasterizers (`swrast`) and will not drive `panfrost`—Stage D should wire `panfrost` directly via a minimal Gallium/EGL surfaceless/DRI frontend (or mirror however `hakios-xnu-kernel`'s Adreno path binds `BoardGPU` to `eagl.c`).
+
+---
+
+## Pre-Flight: Quick Wins & Hardware Extraction (Before Touching Mali)
+
+Before writing `mali.c`, extract the exact Unisoc `ums9230` power/clock sequence from RisingOS's own kernel module (never guess PMU/syscon bit positions—a wrong clock-gate or power-domain write triggers an instant `SError` on bus access) and inspect the existing `hakios` GPU/display hooks.
+
+1. **Disassemble Unisoc's `mali_kbase.ko` power/DVFS path and check `boot_a` headroom**
+Pull `/vendor/lib/modules/mali_kbase.ko` from RisingOS and inspect `gpu@23100000`, `dpu@31000000`, and `boot_a` partition size:
+```fish
+# 1. Extract Mali platform power/clock code from stock RisingOS module
+adb shell su -c "cat /vendor/lib/modules/mali_kbase.ko" > /tmp/mali_kbase.ko
+llvm-nm /tmp/mali_kbase.ko | grep -iE 'pm_callback|power_on|power_off|dvfs|sprd|syscon|clk|freq'
+llvm-objdump -d --symbolize-operands /tmp/mali_kbase.ko \
+  | grep -A 80 -E '<(pm_callback_power_on|sprd_gpu_.*|gpu_power_on|mali_platform_.*)>:'
+
+# 2. Extract exact DT nodes for GPU, PMU, APB syscons, and DPU
+awk '/gpu@23100000/,/};/' ~/Documents/xnu/live_c35.dts
+awk '/dpu@31000000|dispc@31000000/,/};/' ~/Documents/xnu/live_c35.dts
+
+# 3. Check actual boot_a partition size (to budget md0.apfs growth for Panfrost)
+adb shell su -c "blockdev --getsize64 /dev/block/by-name/boot_a"
+
+```
+
+
+2. **Optional Quick Win — Paced Display Refresh (`fb_double=1` / DPU VSync)**
+Currently `MiniIOMobileFramebuffer.cpp` runs `fb_double=0` with no panel scanout counter (`frames written at once`), which causes tearing and lets `backboardd` burn CPU rendering unpaced frames.
+
+
+* **Immediate 60 Hz pacing:** If `dpu@31000000` exposes a VSYNC/TE interrupt or `LAYER0_ADDR` shadow-register flip (standard on Unisoc `dpu_r4p0` / `dpu_lite_r2p0` in `ums9230`), allocate a second 1080×2408×4 (~9.9 MB) framebuffer buffer and flip base addresses on VSYNC (`fb_double=1`). Even a software 16.6 ms `thread_call` vsync tick in `MiniIOMobileFramebuffer` cuts wasted CPU compositing immediately.
+* **Skip CPU `llvmpipe`:** Building `llvmpipe` pulls in `libLLVM` (~35–60 MB), which risks overflowing `boot_a` and still bottlenecks on CPU memory bandwidth. Jump straight to Mali Stages A–D after checking DPU vsync.
+
+
+
+---
+
+## Stage A — Kernel Mali Power, Clocks & Probe (`bsd/dev/board/rmx3511_gpu.c`)
+
+**Goal:** Safely power on `gpu@23100000`, reset the Mali core, read `GPU_ID` (`0x9091xxxx`), verify core masks (`SHADER_PRESENT = 0x1`, `L2_PRESENT = 0x1`, `TILER_PRESENT = 0x1`), and bring the shader/tiler/L2 cores to `READY` without triggering an `SError`.
+
+### 1. Unisoc `ums9230` Power & Clock Ungate Sequence
+
+Because `vddgpu` (`DCDC_GPU`) is already `regulator-always-on` in DT, bring-up only needs the PMU domain wake, APB/core clock enables, and DVFS index selection:
+
+* Map the 4 syscon/MMIO windows with `ml_io_map(..., VM_WIMG_IO)`:
+* `pmu_apb_regs` (`0x64020000`) — clear `top-force-shutdown` (`offset 0x2c4`, bit `0x2000000` per DT; verify whether Unisoc uses the `SET`/`CLR` alias banks at `+0x1000`/`+0x2000` in `mali_kbase.ko`) and poll the matching `PWR_STATUS` field until the GPU domain reports `WAKEUP` (`0x0`).
+
+
+* `aon_apb_regs` (`0x64000000`) and `gpu_apb_regs` (`0x23000000`) — enable GPU APB / core bus clocks and deassert GPU soft-reset bits (exact offsets verified from Step 1's `mali_kbase.ko` dump—do not hardcode before confirming).
+* `gpu_dvfs_apb_regs` (`0x23014000`) & `topdvfs_controller` (`0x64014000`) — select a safe initial OPP (e.g., index 0 `384 MHz` or index 1 `512 MHz` first, saving `850 MHz` until thermal throttling is wired).
+
+
+
+
+* **Safety rule:** Perform a single 32-bit read of `GPU_ID` (`0x23100000 + 0x000`) only *after* polling `pmu_apb` power status = awake and inserting `dsb sy` + `delay(100)`.
+
+### 2. Standard Mali-G57 (Valhall JM) Probe & Core Power-On
+
+All offsets below are fixed ARM Mali Valhall JM architectural offsets relative to `0x23100000`:
+
+| Register | Offset | Stage A Action / Expected Value |
+| --- | --- | --- |
+| `GPU_ID` | `0x000` | Read; expect `0x9091xxxx` (Valhall `r0p1`, Mali-G57) |
+| `L2_FEATURES` / `MMU_FEATURES` | `0x004` / `0x014` | Log `VA_BITS` (48) and `PA_BITS` (40 or 48) |
+| `AS_PRESENT` / `JS_PRESENT` | `0x018` / `0x01C` | Expect `0xFF` (8 AS) and `0x7` (3 Job Slots: `JS0–JS2`) |
+| `GPU_INT_CLEAR` / `GPU_INT_MASK` | `0x024` / `0x028` | Clear `0xFFFFFFFF`; write `GPU_CMD` (`0x030`) = `0x1` (`SOFT_RESET`) |
+| `GPU_INT_RAWSTAT` | `0x020` | Poll `BIT(8)` (`RESET_COMPLETED`) with 50 ms timeout |
+| `COHERENCY_FEATURES` / `ENABLE` | `0x300` / `0x304` | Log features; write `0x1F` (`COHERENCY_NONE`) if no ACE |
+| `L2_PWRON_LO` / `TILER_PWRON_LO` / `SHADER_PWRON_LO` | `0x1A0` / `0x190` / `0x180` | Write `*_PRESENT_LO` (`0x120`/`0x110`/`0x100`) to power on |
+| `L2_READY_LO` / `TILER_READY_LO` / `SHADER_READY_LO` | `0x160` / `0x150` / `0x140` | Poll until `(*_READY_LO & *_PRESENT_LO) == *_PRESENT_LO`
+
+ |
+
+**Stage A Verification Gate:** `console-ramoops-0` logs `mali: GPU_ID=0x90910010 (Valhall G57 MP1) L2=0x1 TILER=0x1 SHADER=0x1 ready`, and iOS 16.5 continues booting normally to `SpringBoard`.
+
+---
+
+## Stage B — Mali MMU (`AS0`), Cache Coherency & Job Manager Self-Test
+
+**Goal:** Prove end-to-end DMA, 4-level AArch64 MMU address translation, shared GICv3 SPI 60 IRQ delivery, and Mali L2 → DRAM cache coherency via a kernel-space self-test before touching `IOKit` or userland.
+
+### 1. Mali Built-In MMU (`AS0`, Base `0x2400`) with 16 KB XNU Backing Pages
+
+* **Page Table Format:** Configure `AS0` for **AArch64 4 KB Stage-1 (`ARM_64_LPAE_S1`)**:
+* 4 levels (`PGD -> PUD -> PMD -> PTE`), 512 × 8-byte descriptors per 4 KB table. Allocate one 16 KB XNU page via `kmem_alloc_contig` / `IOMemoryDescriptor` and carve 4 × 4 KB sub-tables out of it (keeping physical addresses 4 KB-aligned).
+* Every 16 KB XNU physical page mapped at GPU VA `va` populates 4 consecutive L3 PTEs (`va + 0x0000`, `+0x1000`, `+0x2000`, `+0x3000`) with `PTE_VALID | PTE_PAGE | AF | SH_INNER | AP_RW | ATTR_IDX(0)`.
+* **Attribute Indirection (`AS_MEMATTR_LO` at `0x2408`):** Set Attr0 = `0x88` (normal inner/outer write-back inside Mali L2) for GPU-private buffers, Attr1 = `0x48` (non-cacheable) for scratch/descriptor rings if needed.
+* **Translation Control (`AS_TRANSCFG_LO` at `0x2430`):** Set `ADRMODE = 6` (`AARCH64_4K`), `PTW_MEMATTR = NON_SHAREABLE` (or `OUTER_SHAREABLE` only if `COHERENCY_FEATURES` advertises it).
+* **Load & Activate:** Write PGD physical address to `AS_TRANSTAB_LO/HI` (`0x2400`/`0x2404`), issue `AS_COMMAND_UPDATE` (`0x1`) to `AS_COMMAND` (`0x2418`), and poll `AS_STATUS` (`0x2428`) until bit 0 (`AS_ACTIVE`) clears.
+
+
+* **Cache Maintenance:** Since XNU CPU pages are cached and Mali is non-coherent, either map GPU page-table/descriptor buffers with `VM_WIMG_WCOMB` (recommended for descriptors + page tables to avoid subtle cacheline races) or call `FlushPoC_DcacheRegion()` before `AS_COMMAND_UPDATE` / `JS_COMMAND_START` and `InvalidatePoC_DcacheRegion()` after `GPU_CMD_CLEAN_INV_CACHES` (`0x8`) completes.
+
+### 2. Shared GICv3 Interrupt (`SPI 60`, INTID `92`)
+
+Mali-G57 on `ums9230` ORs all three interrupt lines (`GPU`, `MMU`, `JOB`) onto a single level-high GIC SPI (`0x3c` = SPI 60, INTID 92).
+
+* Register one ISR on INTID `92` (same pattern as `rmx3511_input.c` / `ufshci`) that reads `GPU_INT_STAT` (`0x02C`), `MMU_INT_STAT` (`0x200C`), and `JOB_INT_STAT` (`0x100C`), clears active bits via `*_INT_CLEAR`, logs any `MMU_PAGE_FAULT` (`AS_FAULTSTATUS` + `AS_FAULTADDRESS`), and wakes a kernel `thread_wakeup()` fence on `JOB_INT_STAT` done/failed bits.
+* Start Stage B with polling on `JOB_INT_RAWSTAT` first, then unmask `JOB_INT_MASK`/`MMU_INT_MASK`/`GPU_INT_MASK` and verify the INTID `92` ISR fires.
+
+### 3. Two-Step Kernel Self-Test (Boot-Time or `sysctl` Trigger)
+
+Run on `JS1` (`0x1880`, non-fragment slot) using `AS0`:
+
+1. **`NULL` Job (`type = 1`, 64-byte Valhall JM job header):** Zero-fill a 64-byte descriptor at GPU VA `0x1000000`, set `type = 1`, `next = 0`, write `JS1_HEAD_NEXT_LO/HI` (`0x18C0`/`0x18C4`), `JS1_AFFINITY_NEXT_LO` (`0x18D0`) = `0x1`, `JS1_CONFIG_NEXT` (`0x18D8`) = `0 | JS_CONFIG_START_FLUSH_CLEAN_INVALIDATE | JS_CONFIG_END_FLUSH_CLEAN_INVALIDATE`, then `JS1_COMMAND_NEXT` (`0x18E0`) = `0x1` (`START`).
+* *Proves:* MMU table walk works, Job Manager fetches descriptor from DRAM, and `JOB_INT_RAWSTAT` bit `1` (`DONE_1`) fires cleanly.
+
+
+2. **`WRITE_VALUE` Job (`type = 2`):** Point the target VA to a second 16 KB buffer pre-filled with `0xDEADBEEF`, request `WRITE_VALUE_TYPE_ZERO` (or timestamp), run on `JS1`, issue `GPU_CMD_CLEAN_INV_CACHES` (`0x08`), invalidate CPU cache on the target page, and assert the CPU reads back the GPU-written value (`0x0` or non-`0xDEADBEEF` timestamp).
+
+**Stage B Verification Gate:** `ramoops` prints `mali: AS0 MMU active, SPI 92 IRQ ok, NULL job DONE, WRITE_VALUE 0xdeadbeef -> 0x0 verified`.
+
+---
+
+## Stage C — `BoardGPU.cpp` UserClient / Panfrost UAPI Bridge
+
+**Goal:** Expose a Panfrost-compatible `IOUserClient` from `HakiosGPU` (`iokit/Kernel/BoardGPU.cpp`) that keeps Qualcomm Adreno working on Qualcomm boards while switching to the Mali backend when `rmx3511_gpu` is active.
+
+### 1. Inspect Existing `BoardGPU.cpp` & `adreno.c` Contract First
+
+Check how `BoardGPU.cpp` currently dispatches selectors, maps BO memory into userland (`clientMemoryForType` or `IOMemoryDescriptor::createMappingInTask`), and imports `IOSurface` backing memory:
+
+```fish
+grep -nE 'externalMethod|kHakiosGPU|IOSurface|clientMemoryForType|createMapping' \
+  ~/Documents/xnu/xnu-12377-hakios/iokit/Kernel/BoardGPU.cpp
+
+```
+
+### 2. Panfrost-Shaped Selector Set (Mirroring Linux `panfrost_drm.h`)
+
+Keep the surface minimal—Panfrost only needs 7 operations to run full OpenGL ES 3.x:
+
+| Selector | Linux `panfrost_drm.h` Equivalent | Kernel Implementation on XNU |
+| --- | --- | --- |
+| `GET_PARAM` | `DRM_IOCTL_PANFROST_GET_PARAM` | Return `GPU_PROD_ID` (`0x9091`), `GPU_REVISION`, `SHADER_PRESENT`, `TILER_PRESENT`, `L2_PRESENT`, `TILER_FEATURES`, `MEM_FEATURES`, `MMU_FEATURES`, `TEXTURE_FEATURES_0..3`, `THREAD_MAX_THREADS`, `THREAD_MAX_WORKGROUP_SIZE`, `THREAD_MAX_BARRIER_SIZE`, `THREAD_FEATURES`, `JS_FEATURES0..15`, `NR_CORE_GROUPS` (all read directly from Mali registers in Stage A) |
+| `CREATE_BO` | `DRM_IOCTL_PANFROST_CREATE_BO` | Allocate 16 KB-rounded contiguous or scatter-gather physical pages (`IOBufferMemoryDescriptor`), assign a unique GPU VA range from a per-client `AS` allocator (4 KB PTEs in Mali MMU), return `{handle, offset, size}` |
+| `MMAP_BO` | `DRM_IOCTL_PANFROST_MMAP_BO` | Map the BO's `IOMemoryDescriptor` into the calling user task (`kIOMapWriteCombineCache` for non-coherent Mali) and return the user VA |
+| `IMPORT_IOSURFACE` | Prime/dmabuf import | Look up `IOSurface` by `IOSurfaceID` (reusing `IOCoreSurfaceRoot` / `BoardGPU.cpp`'s existing lookup), pin its physical pages, map them into the client's Mali MMU address space, and return `{handle, gpu_va, size}` for **zero-copy** scanout & `OES_EGL_image` |
+| `SUBMIT` | `DRM_IOCTL_PANFROST_SUBMIT` | Validate `jc` (job chain VA), `requirements` (`PANFROST_JD_REQ_FS` -> `JS0`, otherwise `JS1`), `bo_handles[]`, `in_syncs`, `out_sync`; serialize per-slot queue, clean caches if needed, submit to `JS0`/`JS1`, signal `out_sync` fence on IRQ completion |
+| `WAIT_BO` / `WAIT_SYNC` | `DRM_IOCTL_PANFROST_WAIT_BO` | Sleep on the BO's last fence with timeout (`msleep` / `lck_mtx_sleep_deadline`), flush Mali L2 (`GPU_CMD_CLEAN_INV_CACHES`) before returning to CPU |
+| `DESTROY_BO` / `MADVISE` | `DRM_IOCTL_GEM_CLOSE` / `MADVISE` | Wait for active fences, unmap 4 KB PTEs + `AS_COMMAND_FLUSH_PT`, release `IOMemoryDescriptor`; `MADVISE` can stub to `retained = 1` initially |
+
+* **Address Space Simplification for v1:** Start with **one dedicated Mali Address Space (`AS0`)** for `backboardd` (the only GPU client initially), then assign `AS1–AS7` per `IOUserClient` instance once apps request GPU contexts. That avoids AS-eviction complexity while still isolating `backboardd` cleanly.
+
+**Stage C Verification Gate:** Build a tiny standalone Darwin userland test binary (`mali_test`, ~150 lines) that opens `HakiosGPU`, calls `GET_PARAM` (`0x9091`), `CREATE_BO`, `MMAP_BO`, writes a `WRITE_VALUE` job from userland, calls `SUBMIT` + `WAIT_BO`, and verifies the mutated bytes from userland.
+
+---
+
+## Stage D — Userland Darwin `arm64` Mesa Panfrost + `eagl.c` Integration
+
+**Goal:** Replace CPU rendering in `backboardd` (`CA::WindowServer::EAGLServer`) with hardware-accelerated OpenGL ES 3.0 via Mesa Panfrost talking to `HakiosGPU`, presenting directly into `IOSurface` buffers.
+
+### 1. Audit `eagl.c` & `userland/userland/build.sh` First
+
+Before cross-compiling Mesa, inspect how `hakios-xnu-kernel/userland/userland/src/eagl.c` currently binds `EAGLContext`, `renderbufferStorage:fromDrawable:`, and `OES_EGL_image` to `gl_osmesa.c` (and whether any `freedreno` / `dri` / `libdrm` shim already exists in the repo):
+
+```fish
+ls -la ~/Documents/xnu/hakios-xnu-kernel/userland/userland/src/
+grep -nE 'OSMesa|BoardGPU|HakiosGPU|IOSurface|EAGL|drm|gallium' \
+  ~/Documents/xnu/hakios-xnu-kernel/userland/userland/src/eagl.c \
+  ~/Documents/xnu/hakios-xnu-kernel/userland/userland/src/gl_osmesa.c 2>/dev/null | head -n 60
+
+```
+
+### 2. Cross-Compile Mesa Panfrost for Darwin `arm64` (No LLVM, No `OSMesa`)
+
+Because Mesa's `osmesa` frontend is hardcoded to software rasterizers, build Mesa's **EGL (surfaceless) + GLESv2 + Gallium Panfrost** stack instead (using a minimal `libdrm` shim header/library that translates `drmIoctl(fd, DRM_IOCTL_PANFROST_*, ...)` and `drmSyncobj*` calls directly into `IOConnectCallStructMethod` calls against `HakiosGPU`):
+
+* **Meson cross-file (`darwin-arm64.ini`):** Point to your existing LLVM/Clang + `ld64.lld` + `iPhoneOS16.5.sdk` toolchain (`-target arm64-apple-ios16.5`, `-isysroot .../iPhoneOS16.5.sdk`).
+* **Minimal Meson build options (keeps binary ~4–7 MB stripped):**
+* `-Dplatforms=` (empty — headless/surfaceless EGL only, no X11/Wayland)
+* `-Degl=enabled -Dgles1=disabled -Dgles2=enabled -Dopengl=false -Dglx=disabled`
+* `-Dgallium-drivers=panfrost -Dvulkan-drivers=`
+* `-Dllvm=disabled -Dglvnd=disabled -Dgbm=disabled`
+* `-Dbuildtype=minsize -Dstrip=true`
+
+
+* **`darwin-drm` Shim (`libhakios-drm.c`, ~350 lines):**
+* Intercepts `open("/dev/dri/renderD128")` -> opens `HakiosGPU` via `IOServiceOpen`, returns a synthetic fd.
+* Routes `DRM_IOCTL_VERSION` (returns `"panfrost"` `1.2.0`), `DRM_IOCTL_GET_CAP`, `DRM_IOCTL_PANFROST_*`, `DRM_IOCTL_GEM_CLOSE`, and `DRM_IOCTL_SYNCOBJ_*` to the Stage C `BoardGPU.cpp` selectors.
+* Intercepts `mmap()` on BO offsets (or hooks `panfrost_bo_mmap`) to return the user VA from `MMAP_BO`.
+* Exposes one custom helper `hakios_drm_import_iosurface(int fd, uint32_t iosurface_id, uint32_t *handle, uint64_t *gpu_va)` for zero-copy `IOSurface` textures and FBO attachments.
+
+
+
+### 3. Wiring `eagl.c` (`libhakios-gl.dylib`) & `IOSurface` Zero-Copy
+
+* **`EAGLContext` init:** Create a surfaceless `EGLDisplay` (`EGL_PLATFORM_SURFACELESS_MESA`) backed by `renderD128` -> `panfrost`, create an `EGL_OPENGL_ES3_BIT` `EGLContext`, and dispatch `gl*` entrypoints from `libhakios-gl.dylib` straight to Mesa's `libGLESv2` instead of `OSMesa`.
+* **`IOSurface` Backing (`renderbufferStorage` & `OES_EGL_image`):**
+* **Phase D1 (Fastest bring-up, lowest risk):** Render into normal Panfrost BO FBOs; on `presentRenderbuffer:` (`glFinish()`), `memcpy` (or NEON-copy) the linear BO pixels into the locked `IOSurface` base address. This gets real Mali-G57 rendering on screen immediately without wrestling AFBC/U-interleaved tiling mismatches.
+* **Phase D2 (Zero-copy):** Pass `DRM_FORMAT_MOD_LINEAR` + `hakios_drm_import_iosurface()` via `EGL_EXT_image_dma_buf_import` so Mali renders directly into linear `IOSurface` memory (zero CPU copy for both `backboardd` render targets and app-to-`backboardd` `OES_EGL_image` textures). Note: keep Mali tiling/AFBC disabled for imported `IOSurface`s (`PAN_MESA_DEBUG=noafbc` initially) since `MiniIOMobileFramebuffer` scans out linear `ARGB8888`/`BGRA8888`.
+
+
+
+### 4. Packaging Without Touching `my_preload` or `userdata`
+
+* **Primary option (`md0.apfs` inside `boot_a`):** Check `boot_a` size from the pre-flight step. Most Unisoc T616 devices allocate `32 MB` or `64 MB` to `boot_a`. With `xnu_boot.img` currently at `23.2 MB` and `LLVM` disabled, a ~5–7 MB stripped `libhakios-panfrost.dylib` + `libhakios-gl.dylib` fits directly inside an expanded `md0.apfs` (`12–16 MB`) if `boot_a >= 36 MB` (and `uniLoader` / `board-rmx3511.c` ramdisk reserve is bumped to match).
+
+
+* **Fallback if `boot_a` is capped at `32 MB`:** Check whether `xnu_boot.img` compresses `md0.apfs` or kernel (LZ4/gzip in `uniLoader`), or trim unused debug/test binaries (`svc_test`, `surf_test`, `cpu_test`, `mg_test`) from `md0.apfs` before ever considering touching any read-only UFS partition.
+
+---
+
+## Execution Order & Validation Gates
+
+| Milestone | Scope | Pass Criterion |
+| --- | --- | --- |
+| **0. Pre-flight** | Disassemble `mali_kbase.ko` + check `boot_a` size & DPU DT | Exact `ums9230` PMU/APB/DVFS offsets documented; `boot_a` budget known |
+| **1. Stage A** | `rmx3511_gpu.c` power/clock ungate + reset + core power-on | `GPU_ID=0x9091xxxx` & `SHADER/L2/TILER_READY=0x1` in `ramoops` |
+| **2. Stage B** | `AS0` 4 KB LPAE MMU + SPI 92 IRQ + `NULL` & `WRITE_VALUE` jobs | Kernel self-test writes DRAM via Mali and completes via IRQ |
+| **3. Stage C** | `BoardGPU.cpp` Panfrost selectors + `IOSurface` import | Userland `mali_test` submits a job through `IOUserClient` and passes |
+| **4. Stage D1** | Darwin `arm64` Mesa Panfrost (no LLVM) + `eagl.c` readback path | `mali_gl_test` renders a shaded triangle via Mali-G57 to PNG/FB; then `backboardd` renders SpringBoard via Mali |
+| **5. Stage D2** | Zero-copy `IOSurface` import + DPU VSync (`fb_double=1`) | Tear-free hardware-composited SpringBoard & apps at steady frame pacing
+
+ |
+
+Have your agent start with the **Pre-flight** commands (`mali_kbase.ko` disassembly, `gpu@23100000`/`dpu@31000000` DT snippets, `boot_a` partition size, and `BoardGPU.cpp`/`eagl.c` audit) and paste those results back when ready—that gives us the exact `ums9230` register bits to write Stage A cleanly on the first boot.

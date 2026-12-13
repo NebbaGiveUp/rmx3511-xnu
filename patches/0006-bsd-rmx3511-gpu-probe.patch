@@ -1,0 +1,464 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -125,6 +125,7 @@
+ bsd/dev/board/cputop.c	standard
+ bsd/dev/board/buttons.c	standard
+ bsd/dev/board/rmx3511_input.c	standard
++bsd/dev/board/rmx3511_gpu.c	standard
+ bsd/dev/board/rtc.c	standard
+ bsd/dev/board/battery.c	standard
+ bsd/dev/board/ufs.c	standard
+diff --git a/bsd/dev/board/drivers.c b/bsd/dev/board/drivers.c
+--- a/bsd/dev/board/drivers.c
++++ b/bsd/dev/board/drivers.c
+@@ -98,6 +98,7 @@
+ 		hakios_buttons_init();  /* boot-arg buttons=1: the power and volume keys */
+ 	}
+ 	hakios_rmx3511_input_init();
++	hakios_rmx3511_gpu_init();
+ 	if (CONFIG_QCOM_RTC) {
+ 		hakios_rtc_init();  /* the PMIC's clock, read once for process 1: hw.rtc_seconds (rtc=0: not read) */
+ 	}
+diff --git a/bsd/sys/board/input.h b/bsd/sys/board/input.h
+--- a/bsd/sys/board/input.h
++++ b/bsd/sys/board/input.h
+@@ -73,6 +73,7 @@
+ void hakios_buttons_init(void);        /* boot-arg buttons=1: the phone's power and volume keys */
+ void hakios_rmx3511_input_init(void);  /* RMX3511: buttons + NT36672C SPI3 touch */
+ void hakios_rmx3511_input_quiesce(void);
++void hakios_rmx3511_gpu_init(void);    /* RMX3511: Mali-G57 MP1 bring-up */
+ void hakios_ufs_init(void);           /* ufs=2 to xnuloader: the phone's storage, read only, through the loader (ufs_shared_pa=) */
+ void hakios_ufs_report(const char *when); /* where reading the storage has spent its time so far */
+ bool hakios_ufs_dev(dev_t dev);           /* one of the storage's devices */
+diff --git a/bsd/dev/board/rmx3511_gpu.c b/bsd/dev/board/rmx3511_gpu.c
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/board/rmx3511_gpu.c
+@@ -0,0 +1,426 @@
++/*
++ * Realme C35 (RMX3511 / Unisoc T616 ums9230) ARM Mali-G57 MP1 (Valhall JM)
++ * Stage A bring-up driver:
++ *   1. Powers on PD_GPU_TOP (pmu_apb 0x64020000) and polls PWR_STATUS_DBG_4.
++ *   2. Enables AON GPU_EB (0x64001000) + GPU APB clock gates & QoS (0x23000000)
++ *      + GPU DVFS default index 0 (384 MHz, 0x23014000).
++ *   3. Identifies Mali-G57 r0p1 (0x23100000), performs SOFT_RESET, logs feature
++ *      registers, programs COHERENCY_NONE (0x1F), and powers L2 -> TILER -> SHADER.
++ *
++ * Strictly gated at runtime on /chosen/darwin-board == "rmx3511" (and optional
++ * boot-arg mali_probe=0 to skip) so all other boards remain untouched.
++ */
++
++#include <kern/clock.h>
++#include <libkern/libkern.h>
++#include <mach/mach_types.h>
++#include <machine/machine_routines.h>
++#include <pexpert/device_tree.h>
++#include <pexpert/pexpert.h>
++#include <sys/board/input.h>
++#include <sys/systm.h>
++
++#include "kernel.h"
++#include "log.h"
++
++HAKIOS_DEFINE_SAY(ml_get_interrupts_enabled())
++
++#define HAKIOS_MMIO_SYNC
++#include "mmio.h"
++#include "time.h"
++
++#define BIT32(n)                        (1U << (n))
++
++/* PMU APB (0x64020000) */
++#define PMU_APB_PA                      0x64020000ULL
++#define PMU_APB_SIZE                    0x4000U
++#define PMU_PD_GPU_TOP_CFG_0            0x02C4U
++#define PMU_PD_GPU_TOP_FORCE_SHUTDOWN   BIT32(25)
++#define PMU_PWR_STATUS_DBG_4            0x0500U
++#define PMU_PD_GPU_TOP_STATE_SHIFT      16U
++#define PMU_PD_GPU_C0_STATE_SHIFT       24U
++#define PMU_PD_STATE_MASK               0x1FU
++#define PMU_PD_STATE_ACTIVE             0x00U
++#define PMU_PD_STATE_SHUTDOWN           0x07U
++#define PMU_SYS_SOFT_RST_0              0x0B98U
++#define PMU_GPU_TOP_SOFT_RST            BIT32(2)
++
++/* AON APB (0x64000000) */
++#define AON_APB_PA                      0x64000000ULL
++#define AON_APB_SIZE                    0x4000U
++#define AON_APB_EB0                     0x0000U
++#define AON_APB_EB0_SET                 0x1000U
++#define AON_APB_GPU_EB                  BIT32(11)
++
++/* GPU APB (0x23000000) */
++#define GPU_APB_PA                      0x23000000ULL
++#define GPU_APB_SIZE                    0x3000U
++#define GPU_APB_CORE_CLK                0x0004U
++#define GPU_APB_MEM_CLK                 0x0008U
++#define GPU_APB_SYS_CLK                 0x000CU
++#define GPU_APB_CLK_GATE_EN             BIT32(0)
++#define GPU_APB_NIC400_QOS              0x0010U
++#define GPU_APB_QOS_SEL                 BIT32(16)
++#define GPU_APB_PDC_CTRL_STACK0         0x002CU
++
++/* GPU DVFS APB (0x23014000) */
++#define GPU_DVFS_PA                     0x23014000ULL
++#define GPU_DVFS_SIZE                   0x3000U
++#define GPU_DVFS_HOLD_CTRL              0x0000U
++#define GPU_DVFS_SW_CTRL                0x0020U
++#define GPU_DVFS_FREQ_UPD_BYP           0x0024U
++#define GPU_DVFS_CGM_CFG_DBG            0x0034U
++#define GPU_DVFS_STATE_DBG              0x0038U
++#define GPU_DVFS_CORE_INDEX0_MAP        0x0048U
++#define GPU_DVFS_INDEX_CFG              0x008CU
++#define GPU_DVFS_INDEX_MASK             0x7U
++#define GPU_DVFS_FREQ_UPD_STATE         0x0098U
++#define GPU_DVFS_FREQ_UPD_TYPE_CFG      0x00A4U
++#define GPU_DVFS_UPD_HDSK_EN            BIT32(0)
++#define GPU_DVFS_UPD_DELAY_EN           BIT32(1)
++
++/* Mali-G57 Valhall JM control registers (0x23100000) */
++#define MALI_PA                         0x23100000ULL
++#define MALI_SIZE                       0x10000U
++#define MALI_GPU_ID                     0x0000U
++#define MALI_L2_FEATURES                0x0004U
++#define MALI_CORE_FEATURES              0x0008U
++#define MALI_TILER_FEATURES             0x000CU
++#define MALI_MEM_FEATURES               0x0010U
++#define MALI_MMU_FEATURES               0x0014U
++#define MALI_AS_PRESENT                 0x0018U
++#define MALI_JS_PRESENT                 0x001CU
++#define MALI_GPU_IRQ_RAWSTAT            0x0020U
++#define MALI_GPU_IRQ_CLEAR              0x0024U
++#define MALI_GPU_IRQ_MASK               0x0028U
++#define MALI_GPU_IRQ_STATUS             0x002CU
++#define MALI_GPU_COMMAND                0x0030U
++#define MALI_GPU_STATUS                 0x0034U
++#define MALI_GPU_FAULTSTATUS            0x003CU
++#define MALI_GPU_FAULTADDR_LO           0x0040U
++#define MALI_GPU_FAULTADDR_HI           0x0044U
++#define MALI_GPU_FEATURES_LO            0x0060U
++#define MALI_GPU_FEATURES_HI            0x0064U
++#define MALI_THREAD_MAX_THREADS         0x00A0U
++#define MALI_THREAD_MAX_WORKGROUP       0x00A4U
++#define MALI_THREAD_MAX_BARRIER         0x00A8U
++#define MALI_THREAD_FEATURES            0x00ACU
++#define MALI_TEXTURE_FEATURES_0         0x00B0U
++#define MALI_TEXTURE_FEATURES_1         0x00B4U
++#define MALI_TEXTURE_FEATURES_2         0x00B8U
++#define MALI_TEXTURE_FEATURES_3         0x00BCU
++#define MALI_JS0_FEATURES               0x00C0U
++#define MALI_JS1_FEATURES               0x00C4U
++#define MALI_JS2_FEATURES               0x00C8U
++#define MALI_SHADER_PRESENT_LO          0x0100U
++#define MALI_TILER_PRESENT_LO           0x0110U
++#define MALI_L2_PRESENT_LO              0x0120U
++#define MALI_SHADER_READY_LO            0x0140U
++#define MALI_TILER_READY_LO             0x0150U
++#define MALI_L2_READY_LO                0x0160U
++#define MALI_SHADER_PWRON_LO            0x0180U
++#define MALI_TILER_PWRON_LO             0x0190U
++#define MALI_L2_PWRON_LO                0x01A0U
++#define MALI_SHADER_PWRTRANS_LO         0x0200U
++#define MALI_TILER_PWRTRANS_LO          0x0210U
++#define MALI_L2_PWRTRANS_LO             0x0220U
++#define MALI_COHERENCY_FEATURES         0x0300U
++#define MALI_COHERENCY_ENABLE           0x0304U
++
++#define MALI_CMD_SOFT_RESET             0x1U
++#define MALI_IRQ_RESET_COMPLETED        BIT32(8)
++#define MALI_COHERENCY_NONE             0x1FU /* DT system-coherency = <31> */
++
++static vm_offset_t v_pmu;
++static vm_offset_t v_aon;
++static vm_offset_t v_gpu_apb;
++static vm_offset_t v_gpu_dvfs;
++static vm_offset_t v_mali;
++
++static bool
++rmx3511_board_active(void)
++{
++	DTEntry entry = NULL;
++	const void *prop = NULL;
++	unsigned int len = 0;
++
++	if (SecureDTLookupEntry(NULL, "/chosen", &entry) != kSuccess) {
++		return false;
++	}
++	if (SecureDTGetProperty(entry, "darwin-board", &prop, &len) != kSuccess) {
++		return false;
++	}
++	return len >= 7 && memcmp(prop, "rmx3511", 7) == 0;
++}
++
++static bool
++map_block(vm_offset_t *out, uint64_t pa, vm_size_t sz, const char *name)
++{
++	vm_offset_t va = ml_io_map((vm_offset_t)pa, sz);
++
++	if (va == 0) {
++		say("rmx3511-gpu: ml_io_map failed for %s (0x%llx)\n", name, pa);
++		return false;
++	}
++	*out = va;
++	return true;
++}
++
++/*
++ * Deasserts PMU_PD_GPU_TOP_FORCE_SHUTDOWN and polls PWR_STATUS_DBG_4 until
++ * PD_GPU_TOP leaves shutdown (0x7). Must succeed before touching 0x23000000+.
++ */
++static bool
++rmx_gpu_power_on(void)
++{
++	uint32_t cfg0, pwr, rst0;
++	uint32_t top_st = PMU_PD_STATE_SHUTDOWN, c0_st = 0;
++	uint32_t waited = 0;
++
++	say("rmx3511-gpu: step pmu_apb 0x%llx\n", PMU_APB_PA);
++	cfg0 = rd(v_pmu + PMU_PD_GPU_TOP_CFG_0);
++	pwr = rd(v_pmu + PMU_PWR_STATUS_DBG_4);
++	rst0 = rd(v_pmu + PMU_SYS_SOFT_RST_0);
++	say("rmx3511-gpu: pmu init cfg0=0x%08x pwr_dbg4=0x%08x rst0=0x%08x\n",
++	    cfg0, pwr, rst0);
++
++	if ((rst0 & PMU_GPU_TOP_SOFT_RST) != 0) {
++		wr(v_pmu + PMU_SYS_SOFT_RST_0, rst0 & ~PMU_GPU_TOP_SOFT_RST);
++		spin_us(10U);
++	}
++
++	wr(v_pmu + PMU_PD_GPU_TOP_CFG_0, cfg0 & ~PMU_PD_GPU_TOP_FORCE_SHUTDOWN);
++	spin_us(100U);
++
++	for (uint32_t i = 0; i < 2000U; i++) {
++		pwr = rd(v_pmu + PMU_PWR_STATUS_DBG_4);
++		top_st = (pwr >> PMU_PD_GPU_TOP_STATE_SHIFT) & PMU_PD_STATE_MASK;
++		c0_st = (pwr >> PMU_PD_GPU_C0_STATE_SHIFT) & PMU_PD_STATE_MASK;
++		if (top_st == PMU_PD_STATE_ACTIVE) {
++			break;
++		}
++		spin_us(10U);
++		waited += 10U;
++	}
++
++	say("rmx3511-gpu: pmu after cfg0=0x%08x pwr_dbg4=0x%08x top=0x%x c0=0x%x (%uus)\n",
++	    rd(v_pmu + PMU_PD_GPU_TOP_CFG_0), pwr, top_st, c0_st, waited);
++
++	if (top_st == PMU_PD_STATE_SHUTDOWN) {
++		say("rmx3511-gpu: PD_GPU_TOP remained in shutdown (0x7), aborting\n");
++		return false;
++	}
++	return true;
++}
++
++/*
++ * Mirrors Unisoc mali_clock_on() / maliQosConfig() from mali_kbase_config_qogirl6.c:
++ * enables AON GPU_EB, enables core/mem/sys clock gates, selects DVFS index 0
++ * (TWPLL 384 MHz), and applies NIC400 QoS bypass before MMIO access to Mali.
++ */
++static void
++rmx_gpu_clock_on(void)
++{
++	uint32_t eb0, core_clk, mem_clk, sys_clk, qos, pdc0;
++	uint32_t dvfs_hold, dvfs_sw, dvfs_byp, dvfs_upd, dvfs_idx, dvfs_dbg, dvfs_st;
++
++	say("rmx3511-gpu: step aon_apb 0x%llx\n", AON_APB_PA);
++	eb0 = rd(v_aon + AON_APB_EB0);
++	wr(v_aon + AON_APB_EB0_SET, AON_APB_GPU_EB);
++	spin_us(50U);
++	say("rmx3511-gpu: aon_eb0 0x%08x -> 0x%08x\n", eb0, rd(v_aon + AON_APB_EB0));
++
++	say("rmx3511-gpu: step gpu_apb 0x%llx & gpu_dvfs 0x%llx\n",
++	    GPU_APB_PA, GPU_DVFS_PA);
++	core_clk = rd(v_gpu_apb + GPU_APB_CORE_CLK);
++	mem_clk = rd(v_gpu_apb + GPU_APB_MEM_CLK);
++	sys_clk = rd(v_gpu_apb + GPU_APB_SYS_CLK);
++	qos = rd(v_gpu_apb + GPU_APB_NIC400_QOS);
++	pdc0 = rd(v_gpu_apb + GPU_APB_PDC_CTRL_STACK0);
++	say("rmx3511-gpu: gpu_apb init core=0x%08x mem=0x%08x sys=0x%08x qos=0x%08x pdc0=0x%08x\n",
++	    core_clk, mem_clk, sys_clk, qos, pdc0);
++
++	wr(v_gpu_apb + GPU_APB_CORE_CLK, core_clk | GPU_APB_CLK_GATE_EN);
++	wr(v_gpu_apb + GPU_APB_MEM_CLK, mem_clk | GPU_APB_CLK_GATE_EN);
++	wr(v_gpu_apb + GPU_APB_SYS_CLK, sys_clk | GPU_APB_CLK_GATE_EN);
++	spin_us(200U);
++
++	dvfs_hold = rd(v_gpu_dvfs + GPU_DVFS_HOLD_CTRL);
++	dvfs_sw = rd(v_gpu_dvfs + GPU_DVFS_SW_CTRL);
++	dvfs_byp = rd(v_gpu_dvfs + GPU_DVFS_FREQ_UPD_BYP);
++	dvfs_dbg = rd(v_gpu_dvfs + GPU_DVFS_CGM_CFG_DBG);
++	dvfs_st = rd(v_gpu_dvfs + GPU_DVFS_STATE_DBG);
++	dvfs_idx = rd(v_gpu_dvfs + GPU_DVFS_INDEX_CFG);
++	dvfs_upd = rd(v_gpu_dvfs + GPU_DVFS_FREQ_UPD_TYPE_CFG);
++	say("rmx3511-gpu: dvfs init hold=0x%x sw=0x%x byp=0x%x dbg=0x%x st=0x%x idx=0x%x upd=0x%x map0=0x%x\n",
++	    dvfs_hold, dvfs_sw, dvfs_byp, dvfs_dbg, dvfs_st, dvfs_idx, dvfs_upd,
++	    rd(v_gpu_dvfs + GPU_DVFS_CORE_INDEX0_MAP));
++
++	wr(v_gpu_dvfs + GPU_DVFS_FREQ_UPD_TYPE_CFG,
++	    (dvfs_upd & ~(GPU_DVFS_UPD_HDSK_EN | GPU_DVFS_UPD_DELAY_EN)) |
++	    GPU_DVFS_UPD_HDSK_EN);
++	wr(v_gpu_dvfs + GPU_DVFS_INDEX_CFG, dvfs_idx & ~GPU_DVFS_INDEX_MASK);
++
++	wr(v_gpu_apb + GPU_APB_NIC400_QOS,
++	    (qos & ~0x1FFFFU) | GPU_APB_QOS_SEL);
++	spin_us(100U);
++
++	say("rmx3511-gpu: dvfs after dbg=0x%08x st=0x%08x upd_st=0x%08x\n",
++	    rd(v_gpu_dvfs + GPU_DVFS_CGM_CFG_DBG),
++	    rd(v_gpu_dvfs + GPU_DVFS_STATE_DBG),
++	    rd(v_gpu_dvfs + GPU_DVFS_FREQ_UPD_STATE));
++}
++
++static bool
++mali_soft_reset(void)
++{
++	uint32_t raw = 0, waited = 0;
++
++	wr(v_mali + MALI_GPU_IRQ_CLEAR, 0xFFFFFFFFU);
++	wr(v_mali + MALI_GPU_IRQ_MASK, 0U);
++	wr(v_mali + MALI_GPU_COMMAND, MALI_CMD_SOFT_RESET);
++
++	for (uint32_t i = 0; i < 5000U; i++) {
++		raw = rd(v_mali + MALI_GPU_IRQ_RAWSTAT);
++		if ((raw & MALI_IRQ_RESET_COMPLETED) != 0) {
++			wr(v_mali + MALI_GPU_IRQ_CLEAR, MALI_IRQ_RESET_COMPLETED);
++			say("rmx3511-gpu: SOFT_RESET RESET_COMPLETED (%uus raw=0x%x)\n",
++			    waited, raw);
++			return true;
++		}
++		spin_us(10U);
++		waited += 10U;
++	}
++
++	say("rmx3511-gpu: SOFT_RESET timeout after %uus (raw=0x%08x status=0x%08x)\n",
++	    waited, raw, rd(v_mali + MALI_GPU_STATUS));
++	return false;
++}
++
++static void
++mali_dump_features(void)
++{
++	say("rmx3511-gpu: L2=0x%08x CORE=0x%08x TILER=0x%08x MEM=0x%08x MMU=0x%08x AS=0x%x JS=0x%x\n",
++	    rd(v_mali + MALI_L2_FEATURES),
++	    rd(v_mali + MALI_CORE_FEATURES),
++	    rd(v_mali + MALI_TILER_FEATURES),
++	    rd(v_mali + MALI_MEM_FEATURES),
++	    rd(v_mali + MALI_MMU_FEATURES),
++	    rd(v_mali + MALI_AS_PRESENT),
++	    rd(v_mali + MALI_JS_PRESENT));
++	say("rmx3511-gpu: FEAT_LO=0x%08x FEAT_HI=0x%08x THR max=%u wg=%u bar=%u feat=0x%08x\n",
++	    rd(v_mali + MALI_GPU_FEATURES_LO),
++	    rd(v_mali + MALI_GPU_FEATURES_HI),
++	    rd(v_mali + MALI_THREAD_MAX_THREADS),
++	    rd(v_mali + MALI_THREAD_MAX_WORKGROUP),
++	    rd(v_mali + MALI_THREAD_MAX_BARRIER),
++	    rd(v_mali + MALI_THREAD_FEATURES));
++	say("rmx3511-gpu: TEX0=0x%08x TEX1=0x%08x TEX2=0x%08x TEX3=0x%08x\n",
++	    rd(v_mali + MALI_TEXTURE_FEATURES_0),
++	    rd(v_mali + MALI_TEXTURE_FEATURES_1),
++	    rd(v_mali + MALI_TEXTURE_FEATURES_2),
++	    rd(v_mali + MALI_TEXTURE_FEATURES_3));
++	say("rmx3511-gpu: JS0=0x%08x JS1=0x%08x JS2=0x%08x COH_FEAT=0x%08x COH_EN=0x%08x\n",
++	    rd(v_mali + MALI_JS0_FEATURES),
++	    rd(v_mali + MALI_JS1_FEATURES),
++	    rd(v_mali + MALI_JS2_FEATURES),
++	    rd(v_mali + MALI_COHERENCY_FEATURES),
++	    rd(v_mali + MALI_COHERENCY_ENABLE));
++}
++
++static bool
++mali_power_domain(const char *name, uint32_t present_off, uint32_t pwron_off,
++    uint32_t ready_off, uint32_t pwrtrans_off, uint32_t *out_ready)
++{
++	uint32_t present = rd(v_mali + present_off);
++	uint32_t ready = 0, trans = 0, waited = 0;
++
++	if (present == 0) {
++		say("rmx3511-gpu: %s present=0, skipping\n", name);
++		*out_ready = 0;
++		return false;
++	}
++
++	wr(v_mali + pwron_off, present);
++	for (uint32_t i = 0; i < 2000U; i++) {
++		ready = rd(v_mali + ready_off);
++		trans = rd(v_mali + pwrtrans_off);
++		if ((ready & present) == present && trans == 0) {
++			*out_ready = ready;
++			say("rmx3511-gpu: %s ready=0x%x present=0x%x (%uus)\n",
++			    name, ready, present, waited);
++			return true;
++		}
++		spin_us(10U);
++		waited += 10U;
++	}
++
++	*out_ready = ready;
++	say("rmx3511-gpu: %s timeout present=0x%x ready=0x%x trans=0x%x pwr_dbg4=0x%08x\n",
++	    name, present, ready, trans, rd(v_pmu + PMU_PWR_STATUS_DBG_4));
++	return false;
++}
++
++static void
++rmx_mali_probe(void)
++{
++	uint32_t gpu_id;
++	uint32_t l2_ready = 0, tiler_ready = 0, shader_ready = 0;
++	bool l2_ok, tiler_ok, shader_ok;
++
++	say("rmx3511-gpu: step mali 0x%llx\n", MALI_PA);
++	gpu_id = rd(v_mali + MALI_GPU_ID);
++	say("rmx3511-gpu: GPU_ID=0x%08x\n", gpu_id);
++	if (gpu_id == 0 || gpu_id == 0xFFFFFFFFU) {
++		say("rmx3511-gpu: invalid GPU_ID, aborting\n");
++		return;
++	}
++
++	(void)mali_soft_reset();
++	mali_dump_features();
++
++	wr(v_mali + MALI_COHERENCY_ENABLE, MALI_COHERENCY_NONE);
++	say("rmx3511-gpu: COHERENCY_ENABLE=0x%08x\n",
++	    rd(v_mali + MALI_COHERENCY_ENABLE));
++
++	l2_ok = mali_power_domain("L2", MALI_L2_PRESENT_LO, MALI_L2_PWRON_LO,
++	    MALI_L2_READY_LO, MALI_L2_PWRTRANS_LO, &l2_ready);
++	tiler_ok = mali_power_domain("TILER", MALI_TILER_PRESENT_LO, MALI_TILER_PWRON_LO,
++	    MALI_TILER_READY_LO, MALI_TILER_PWRTRANS_LO, &tiler_ready);
++	shader_ok = mali_power_domain("SHADER", MALI_SHADER_PRESENT_LO, MALI_SHADER_PWRON_LO,
++	    MALI_SHADER_READY_LO, MALI_SHADER_PWRTRANS_LO, &shader_ready);
++
++	say("rmx3511-gpu: probe %s GPU_ID=0x%08x L2=0x%x TILER=0x%x SHADER=0x%x pwr_dbg4=0x%08x\n",
++	    (l2_ok && tiler_ok && shader_ok) ? "ok" : "incomplete",
++	    gpu_id, l2_ready, tiler_ready, shader_ready,
++	    rd(v_pmu + PMU_PWR_STATUS_DBG_4));
++}
++
++void
++hakios_rmx3511_gpu_init(void)
++{
++	int32_t probe = 1;
++
++	if (!rmx3511_board_active()) {
++		return;
++	}
++	(void)PE_parse_boot_argn("mali_probe", &probe, sizeof(probe));
++	if (probe == 0) {
++		say("rmx3511-gpu: skipped (mali_probe=0)\n");
++		return;
++	}
++
++	if (!map_block(&v_pmu, PMU_APB_PA, PMU_APB_SIZE, "pmu_apb") ||
++	    !map_block(&v_aon, AON_APB_PA, AON_APB_SIZE, "aon_apb") ||
++	    !map_block(&v_gpu_apb, GPU_APB_PA, GPU_APB_SIZE, "gpu_apb") ||
++	    !map_block(&v_gpu_dvfs, GPU_DVFS_PA, GPU_DVFS_SIZE, "gpu_dvfs") ||
++	    !map_block(&v_mali, MALI_PA, MALI_SIZE, "mali")) {
++		return;
++	}
++
++	if (!rmx_gpu_power_on()) {
++		return;
++	}
++	rmx_gpu_clock_on();
++	rmx_mali_probe();
++}

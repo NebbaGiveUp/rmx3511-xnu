@@ -1,0 +1,105 @@
+Two findings from pre-flight remove the biggest architectural risks of this port:
+
+* **`boot_a` is 64 MB** (`~41.8 MB` free after the current `22.2 MB` `xnu_boot.img`), so a stripped no-LLVM Mesa Panfrost + `libhakios-gl.dylib` stack will fit inside an expanded `md0.apfs` without touching `my_preload` or `userdata`.
+
+
+* **`board/gl.h` isolates the entire GL backend behind 5 functions** (`hakios_gl_create`, `hakios_gl_make_current`, `hakios_gl_destroy`, `hakios_gl_library`, `hakios_gl_surface_texture`), meaning Stage D can swap `gl_osmesa.c` for a surfaceless EGL + Panfrost backend while leaving `eagl.c` virtually untouched.
+
+
+
+Before coding Stage A (`rmx3511_gpu.c`), extract the final 3 register details from your local Android kernel tree and `mali_kbase.ko` so the first MMIO read of `0x23100000` does not trigger an unclocked-bus `SError`.
+
+---
+
+## Step 1 — Extract Exact `ums9230` Power-Status & Clock-On Writes (Host-Only)
+
+On Unisoc `ums9230`, touching `gpu_apb_regs` (`0x23000000`), `gpu_dvfs_apb_regs` (`0x23014000`), or Mali (`0x23100000`) before the PMU power domain finishes waking (or while DVFS holds the core clock gated) will bus-fault. Pull the exact register-write order from `live_c35.dts`, `mali_kbase.ko`, and `nyx_android_kernel_realme_c35`:
+
+```fish
+# 1. All syscon/power properties on gpu@23100000 (top/core force-shutdown, auto-shutdown, pwr-status)
+awk '/gpu@23100000/,/^	};/' ~/Documents/xnu/live_c35.dts
+
+# 2. Check if Unisoc's Mali platform C source exists directly in nyx_android_kernel_realme_c35
+find ~/Documents/xnu/nyx_android_kernel_realme_c35 -iname '*mali*' -o -iname '*natt*' -o -iname '*qogirl6*gpu*' | head -n 40
+
+# 3. Dump exact PMU/AON/GPU_APB/DVFS register offsets used by mali_power_mode_change & mali_clock_on
+llvm-objdump -d --no-show-raw-insn /tmp/mali_kbase.ko \
+  | awk '/<mali_power_mode_change>:/{f=1} f{print; if (/^$/ || ++n>70) {f=0; n=0}}'
+llvm-objdump -d --no-show-raw-insn /tmp/mali_kbase.ko \
+  | awk '/<mali_clock_on>:/{f=1} f{print; if (/^$/ || ++n>120) {f=0; n=0}}'
+
+# 4. Inspect existing hakios_gpu_* C hook signatures in BoardGPU.cpp
+sed -n '45,85p' ~/Documents/xnu/xnu-12377-hakios/iokit/Kernel/BoardGPU.cpp
+
+```
+
+What to pull from this output before writing C code:
+
+* Whether `pmu_apb_regs` (`0x64020000`) also has a **separate `gpu-core0-force-shutdown` / `pwr-status` register** alongside `0x2c4` bit 25 (`top-force-shutdown`), and whether `mali_power_mode_change` writes via the Unisoc `CLR` alias bank (`+0x2000`) or read-modify-write.
+
+
+* Whether `gpu_core_clk` (`0x23000004`) / `gpu_mem_clk` (`0x23000008`) / `gpu_sys_clk` (`0x2300000c`) work directly once `gpu_eb` (`0x64001000 |= BIT(11)`) is set, or whether `gpu_dvfs_apb_regs` (`0x23014000`) must also be initialized (or disabled via DVFS bypass bit) for the GPU clock tree to run.
+
+
+
+---
+
+## Step 2 — Stage A Implementation (`bsd/dev/board/rmx3511_gpu.c`)
+
+Once Step 1 confirms the exact `pmu_apb` and `gpu_dvfs` bits, implement a standalone, read-only probe driver (`bsd/dev/board/rmx3511_gpu.c`) wired into your RMX3511 board init path—gated behind a boot-arg (e.g., `mali_probe=1`, or enabled by default with per-step `kprintf` breadcrumbs so any fault pinpoints the exact register).
+
+### 1. Safe Power/Clock Sequence
+
+Map each MMIO range via `ml_io_map(phys, size, VM_WIMG_IO)` and log a breadcrumb *before* touching each bank:
+
+1. **`pmu_apb` (`0x64020000`, `0x4000`):** Clear `top-force-shutdown` (`0x2c4` bit 25, plus any `gpu-core` shutdown/auto-shutdown bit found in Step 1), `dsb sy`, and poll the PMU `PWR_STATUS` register for GPU top/core = `WAKEUP` (`0x0`) with a 20 ms timeout.
+
+
+2. **`aon_apb` (`0x64000000`, `0x4000`):** Set `gpu_eb` (`BIT(11)` = `0x800` at offset `0x0`, or write `0x800` to the SET bank `+0x1000`), `dsb sy`, `delay(50)`.
+
+
+3. **`gpu_apb` (`0x23000000`, `0x3000`) & `gpu_dvfs` (`0x23014000`, `0x3000`):** Enable `gpu_core_gate` (`0x04` bit 0, mux `1` = `384 MHz` `twpll_384m` or `2` = `512 MHz` `twpll_512m`, div `0`), `gpu_mem_gate` (`0x08` bit 0), and `gpu_sys_gate` (`0x0c` bit 0), plus the exact `topdvfs`/`gpu_dvfs` enable/index-0 sequence from Step 1. Insert `dsb sy` and `delay(100)`.
+
+
+4. **`mali` (`0x23100000`, `0x100000`):** First read `GPU_ID` (`+0x000`). Abort cleanly (do not panic) if `GPU_ID == 0` or `0xFFFFFFFF`.
+
+### 2. ARM Mali-G57 (Valhall JM) Reset, Identification & Core Power-On
+
+Execute the standard Panfrost/Mali-JM bring-up sequence on `0x23100000`:
+
+| Step | Register (Offset) | Action & Expected Result |
+| --- | --- | --- |
+| 1. Identify | `GPU_ID` (`0x000`) | Expect `(id >> 16) == 0x9091` (Mali-G57 `r0p1`) |
+| 2. Soft reset | `GPU_INT_CLEAR` (`0x024`) = `0xFFFFFFFF`<br>
+
+<br>`GPU_INT_MASK` (`0x028`) = `0`<br>
+
+<br>`GPU_CMD` (`0x030`) = `0x1` (`SOFT_RESET`) | Poll `GPU_INT_RAWSTAT` (`0x020`) for `BIT(8)` (`RESET_COMPLETED`) up to 50 ms; clear `BIT(8)` |
+| 3. Dump features | `L2_FEATURES` (`0x004`), `TILER_FEATURES` (`0x00C`), `MEM_FEATURES` (`0x010`), `MMU_FEATURES` (`0x014`), `AS_PRESENT` (`0x018`), `JS_PRESENT` (`0x01C`), `THREAD_MAX_*` (`0x0A0..0x0AC`), `TEXTURE_FEATURES_0..3` (`0x0B0..0x0BC`), `JS_FEATURES0..2` (`0x0C0..0x0C8`) | Log once to `ramoops`—these exact values populate Stage C's `PANFROST_GET_PARAM` table |
+| 4. Coherency | `COHERENCY_FEATURES` (`0x300`), `COHERENCY_ENABLE` (`0x304`) | Log `COHERENCY_FEATURES`; write `0x1F` (`COHERENCY_NONE`) to `COHERENCY_ENABLE` |
+| 5. Power on L2 first | `L2_PRESENT_LO` (`0x120`) -> `L2_PWRON_LO` (`0x1A0`) | Poll `L2_READY_LO` (`0x160`) until `(ready & present) == present` (20 ms timeout) |
+| 6. Power on Tiler + Shader | `TILER_PRESENT_LO` (`0x110`) -> `TILER_PWRON_LO` (`0x190`)<br>
+
+<br>`SHADER_PRESENT_LO` (`0x100`) -> `SHADER_PWRON_LO` (`0x180`) | Poll `TILER_READY_LO` (`0x150`) and `SHADER_READY_LO` (`0x140`) until both match `*_PRESENT_LO` (`0x1`)
+
+ |
+
+### 3. Stage A Pass Criterion
+
+* `console-ramoops-0` logs `rmx3511-gpu: GPU_ID=0x9091xxxx`, `RESET_COMPLETED`, non-zero feature masks (`AS_PRESENT`, `JS_PRESENT=0x7`), and `L2=0x1 TILER=0x1 SHADER=0x1 ready` with zero `SError` or timeout.
+* iOS 16.5 continues booting normally to `SpringBoard` and touch remains responsive.
+
+
+
+---
+
+## Step 3 — Keep Stage B & Stage D Cleanly Decoupled
+
+* **As soon as Stage A passes:** Move directly to Stage B inside `rmx3511_gpu.c`—allocate a single 16 KB `VM_WIMG_WCOMB` page carved into 4 × 4 KB LPAE tables for `AS0` (`0x2400`), register the shared GICv3 `SPI 60` (`INTID 92`) ISR, and run the `NULL` (`type=1`) + `WRITE_VALUE` (`type=2`) self-test on `JS1` (`0x1880`).
+
+
+* **While Stage A/B are running on device:** Your agent can in parallel check `nyx_android_kernel_realme_c35/drivers/gpu/drm/sprd/qogirl6/` for a quick `dpu@31000000` (`SPI 27`) VSync / double-buffer flip (`fb_double=1`), and start cross-compiling Mesa **Panfrost** (`-Dgallium-drivers=panfrost -Degl=enabled -Dgles2=enabled -Dllvm=disabled -Dplatforms=`) for `arm64-apple-ios16.5` so Stage D is ready the moment Stage C's `BoardGPU.cpp` selectors pass `mali_test`.
+
+
+
+Have your agent run Step 1 and paste the `gpu@23100000` DT node + `mali_power_mode_change` / `mali_clock_on` register sequence (or C source if present in `nyx_android_kernel_realme_c35`), and we can lock down the exact `rmx3511_gpu.c` Stage A code without risking a blind bus-fault boot.
