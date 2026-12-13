@@ -70,7 +70,7 @@ diff --git a/bsd/dev/board/rmx3511_gpu.c b/bsd/dev/board/rmx3511_gpu.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/board/rmx3511_gpu.c
-@@ -0,0 +1,1296 @@
+@@ -0,0 +1,1319 @@
 +/*
 + * Realme C35 (RMX3511 / Unisoc T616 ums9230) ARM Mali-G57 MP1 (Valhall JM)
 + * kernel driver (Stages A, B, and C):
@@ -335,22 +335,25 @@ new file mode 100644
 +void
 +hakios_mali_record_test(const char *line)
 +{
-+	if (line != NULL && line[0] != '\0') {
++	if (line != NULL && line[0] != 0) {
 +		(void)snprintf(rmx_gpu_cache[4], sizeof(rmx_gpu_cache[4]),
 +		    "rmx3511-gpu: %s\n", line);
 +		say("%s", rmx_gpu_cache[4]);
-+		if (rmx_gpu_cache[5][0] == '\0') {
-+			(void)snprintf(rmx_gpu_cache[5], sizeof(rmx_gpu_cache[5]),
-+			    "rmx3511-gpu: stats sub=%u/%u done=%u/%u fail=%u/%u err=0x%x/0x%x mmu=0x%x\n",
-+			    __atomic_load_n(&mali_sub_cnt[0], __ATOMIC_SEQ_CST),
-+			    __atomic_load_n(&mali_sub_cnt[1], __ATOMIC_SEQ_CST),
-+			    __atomic_load_n(&mali_done_cnt[0], __ATOMIC_SEQ_CST),
-+			    __atomic_load_n(&mali_done_cnt[1], __ATOMIC_SEQ_CST),
-+			    __atomic_load_n(&mali_fail_cnt[0], __ATOMIC_SEQ_CST),
-+			    __atomic_load_n(&mali_fail_cnt[1], __ATOMIC_SEQ_CST),
-+			    isr_slot_err[0], isr_slot_err[1], isr_mmu_fault_st);
-+			say("%s", rmx_gpu_cache[5]);
-+		}
++		(void)snprintf(rmx_gpu_cache[5], sizeof(rmx_gpu_cache[5]),
++		    "rmx3511-gpu: stats sub=%u/%u done=%u/%u fail=%u/%u err=0x%x/0x%x mmu=0x%x@0x%llx\n",
++		    __atomic_load_n(&mali_sub_cnt[0], __ATOMIC_SEQ_CST),
++		    __atomic_load_n(&mali_sub_cnt[1], __ATOMIC_SEQ_CST),
++		    __atomic_load_n(&mali_done_cnt[0], __ATOMIC_SEQ_CST),
++		    __atomic_load_n(&mali_done_cnt[1], __ATOMIC_SEQ_CST),
++		    __atomic_load_n(&mali_fail_cnt[0], __ATOMIC_SEQ_CST),
++		    __atomic_load_n(&mali_fail_cnt[1], __ATOMIC_SEQ_CST),
++		    isr_slot_err[0], isr_slot_err[1], isr_mmu_fault_st,
++		    (unsigned long long)isr_mmu_fault_addr);
++		say("%s", rmx_gpu_cache[5]);
++		isr_slot_err[0] = 0U;
++		isr_slot_err[1] = 0U;
++		isr_mmu_fault_st = 0U;
++		isr_mmu_fault_addr = 0ULL;
 +	}
 +}
 +
@@ -809,7 +812,7 @@ new file mode 100644
 +	entry = (phys & ~0xFFFULL) |
 +	    (1ULL << 10) |
 +	    ((flags & HAKIOS_MALI_MAP_RO) ? (3ULL << 6) : (1ULL << 6)) |
-+	    ((flags & HAKIOS_MALI_MAP_NC) ? (1ULL << 2) : 0ULL) |
++	    ((flags & HAKIOS_MALI_MAP_NC) ? (1ULL << 2) : (3ULL << 8)) |
 +	    ((flags & HAKIOS_MALI_MAP_NOEXEC) ? (1ULL << 54) : 0ULL) |
 +	    0x3ULL;
 +	*pte = entry;

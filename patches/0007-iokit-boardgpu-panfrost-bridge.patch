@@ -1,5 +1,5 @@
 diff --git a/iokit/Kernel/BoardGPU.cpp b/iokit/Kernel/BoardGPU.cpp
-index 8f4aeb1..7e0935b 100644
+index 8f4aeb1..0f84ec7 100644
 --- a/iokit/Kernel/BoardGPU.cpp
 +++ b/iokit/Kernel/BoardGPU.cpp
 @@ -74,12 +74,79 @@ static void gpuSayWhose(void);
@@ -451,7 +451,15 @@ index 8f4aeb1..7e0935b 100644
  		b->memory = memory;
  		b->kernel = s->kbase + PAGE_SIZE;
  		b->flushSize = size;
-@@ -2071,6 +2278,395 @@ HakiosGPUUserClient::clientMemoryForType(UInt32 type, IOOptionBits * options, IO
+@@ -2064,13 +2271,402 @@ HakiosGPUUserClient::clientMemoryForType(UInt32 type, IOOptionBits * options, IO
+ 		b->memory->retain();
+ 		b->seen = true;
+ 		*memory = b->memory;
+-		*options = 0;
++		*options = gGPUCached ? 0 : kIOMapWriteCombineCache;
+ 		ret = kIOReturnSuccess;
+ 	}
+ 	IOLockUnlock(gGPULock);
  	return ret;
  }
  

@@ -1207,7 +1207,7 @@ drmSyncobjTransfer(int fd,
 void *
 hakios_drm_bo_mmap(int fd, uint32_t handle, off_t bo_offset, size_t size)
 {
-	(void)size;
+	(void)fd;
 	io_connect_t conn = ensure_connection();
 	if (conn == MACH_PORT_NULL) {
 		errno = ENODEV;
@@ -1217,45 +1217,35 @@ hakios_drm_bo_mmap(int fd, uint32_t handle, off_t bo_offset, size_t size)
 	struct k_panfrost_mmap_bo kreq = { .handle = handle, .flags = 0, .offset = 0 };
 	if (call_struct(kPanfrostMmapBO, &kreq, sizeof(kreq), &kreq, sizeof(kreq)) < 0)
 		return MAP_FAILED;
-
-	/* Reuse existing mapping for this BO handle if already mapped. */
-	pthread_mutex_lock(&g_lock);
-	for (int i = 0; i < HAKIOS_MAX_MAPS; i++) {
-		if (g_maps[i].used && g_maps[i].handle == handle) {
-			void *ret = (void *)((uintptr_t)g_maps[i].base + (uintptr_t)bo_offset);
-			pthread_mutex_unlock(&g_lock);
-			return ret;
-		}
-	}
-	pthread_mutex_unlock(&g_lock);
-
-	mach_vm_address_t addr = 0;
-	mach_vm_size_t mapped_size = 0;
-	kern_return_t kr = IOConnectMapMemory(conn, handle, mach_task_self(),
-	                                      &addr, &mapped_size, kIOMapAnywhere);
-	if (kr != KERN_SUCCESS || addr == 0) {
-		errno = kr_to_errno(kr);
+	if (kreq.offset == 0) {
+		errno = EIO;
 		return MAP_FAILED;
 	}
 
+	uint64_t bo_sz = (uint64_t)size;
+	(void)bo_lookup(handle, NULL, &bo_sz);
+	if (bo_sz == 0)
+		bo_sz = HAKIOS_PAGE_SIZE;
+
 	pthread_mutex_lock(&g_lock);
-	int free_idx = -1;
+	int slot = -1;
 	for (int i = 0; i < HAKIOS_MAX_MAPS; i++) {
-		if (!g_maps[i].used) {
-			free_idx = i;
+		if (g_maps[i].used && g_maps[i].handle == handle) {
+			slot = i;
 			break;
 		}
+		if (!g_maps[i].used && slot < 0)
+			slot = i;
 	}
-	if (free_idx >= 0) {
-		g_maps[free_idx].used = true;
-		g_maps[free_idx].handle = handle;
-		g_maps[free_idx].base = addr;
-		g_maps[free_idx].size = mapped_size;
+	if (slot >= 0) {
+		g_maps[slot].used = true;
+		g_maps[slot].handle = handle;
+		g_maps[slot].base = (mach_vm_address_t)kreq.offset;
+		g_maps[slot].size = (mach_vm_size_t)bo_sz;
 	}
 	pthread_mutex_unlock(&g_lock);
-	(void)fd;
 
-	return (void *)((uintptr_t)addr + (uintptr_t)bo_offset);
+	return (void *)((uintptr_t)kreq.offset + (uintptr_t)bo_offset);
 }
 
 int
@@ -1271,13 +1261,9 @@ hakios_drm_munmap(void *addr, size_t size)
 		uintptr_t a = (uintptr_t)addr;
 		uintptr_t b = (uintptr_t)g_maps[i].base;
 		if (a >= b && a < b + (uintptr_t)g_maps[i].size) {
-			uint32_t handle = g_maps[i].handle;
-			mach_vm_address_t base = g_maps[i].base;
+			/* b->userMap is owned by BoardGPU and released on kPanfrostDestroyBO. */
 			g_maps[i].used = false;
-			io_connect_t conn = g_conn;
 			pthread_mutex_unlock(&g_lock);
-			if (conn != MACH_PORT_NULL)
-				IOConnectUnmapMemory(conn, handle, mach_task_self(), base);
 			return 0;
 		}
 	}
