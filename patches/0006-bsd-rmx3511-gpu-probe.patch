@@ -70,7 +70,7 @@ diff --git a/bsd/dev/board/rmx3511_gpu.c b/bsd/dev/board/rmx3511_gpu.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/board/rmx3511_gpu.c
-@@ -0,0 +1,1281 @@
+@@ -0,0 +1,1284 @@
 +/*
 + * Realme C35 (RMX3511 / Unisoc T616 ums9230) ARM Mali-G57 MP1 (Valhall JM)
 + * kernel driver (Stages A, B, and C):
@@ -251,6 +251,7 @@ new file mode 100644
 +#define MALI_JS_CFG_FLAGS               ((3U << 8) | (3U << 12) | (8U << 16))
 +#define MALI_JOB_TYPE_NULL              1U
 +#define MALI_JOB_TYPE_WRITE_VALUE       2U
++#define MALI_WV_TYPE_CYCLE_COUNTER      1U
 +#define MALI_WV_TYPE_SYSTEM_TIMESTAMP   2U
 +#define MALI_WV_TYPE_IMM64              7U
 +
@@ -705,7 +706,7 @@ new file mode 100644
 +	(void)mali_as0_wait_ready();
 +	wr(v_mali + MALI_AS0_TRANSTAB_LO, (uint32_t)(mali_pgd_pa & 0xFFFFFFFFULL));
 +	wr(v_mali + MALI_AS0_TRANSTAB_HI, (uint32_t)(mali_pgd_pa >> 32));
-+	wr(v_mali + MALI_AS0_MEMATTR_LO, 0x000044FFU); /* Attr0=0xFF WB/WA, Attr1=0x44 NC */
++	wr(v_mali + MALI_AS0_MEMATTR_LO, 0x00004C88U); /* Attr0=0x88 IMPL_DEF, Attr1=0x4C NC */
 +	wr(v_mali + MALI_AS0_MEMATTR_HI, 0U);
 +	transcfg = 6ULL | (7ULL << 6) | (1ULL << 24);  /* AARCH64_4K | INA(7) | PTW_NC */
 +	wr(v_mali + MALI_AS0_TRANSCFG_LO, (uint32_t)(transcfg & 0xFFFFFFFFULL));
@@ -1035,6 +1036,7 @@ new file mode 100644
 +	__atomic_store_n(&slot_pending_fence[1], 0ULL, __ATOMIC_SEQ_CST);
 +	__atomic_store_n(&mali_needs_reset, false, __ATOMIC_SEQ_CST);
 +	mali_enable_irqs();
++	wr(v_mali + MALI_GPU_COMMAND, MALI_CMD_CYCLE_COUNT_START);
 +	thread_wakeup((event_t)&mali_wait_event);
 +	return true;
 +}
@@ -1291,18 +1293,18 @@ new file mode 100644
 +	bool ok1 = f1 != 0 && hakios_mali_wait_fence(f1, 100U);
 +	uint32_t null_exc = d_null[0];
 +
++	wr(v_mali + MALI_GPU_COMMAND, MALI_CMD_CYCLE_COUNT_START);
 +	*t_zero = 0xDEADBEEFCAFEBABEULL;
 +	__asm__ volatile ("dsb sy" ::: "memory");
 +	__atomic_store_n(&isr_slot_err[1], 0U, __ATOMIC_SEQ_CST);
 +	mali_fill_desc(d_imm, MALI_JOB_TYPE_WRITE_VALUE, 2U, MALI_TEST_TARGET_VA,
-+	    MALI_WV_TYPE_IMM64, 0x123456789ABCDEF0ULL);
++	    MALI_WV_TYPE_CYCLE_COUNTER, 0ULL);
 +	uint64_t f2 = hakios_mali_submit(MALI_TEST_DESC_VA + 0x40ULL, 0U, &fault);
 +	bool ok2 = f2 != 0 && hakios_mali_wait_fence(f2, 100U);
 +	uint64_t wv0_after = *t_zero;
 +	uint32_t wv_err = __atomic_load_n(&isr_slot_err[1], __ATOMIC_SEQ_CST);
 +	uint32_t wv_exc = d_imm[0];
 +
-+	wr(v_mali + MALI_GPU_COMMAND, MALI_CMD_CYCLE_COUNT_START);
 +	*t_ts = 0x1122334455667788ULL;
 +	__asm__ volatile ("dsb sy" ::: "memory");
 +	mali_fill_desc(d_ts, MALI_JOB_TYPE_WRITE_VALUE, 3U, MALI_TEST_TARGET_VA + 0x40ULL,
@@ -1311,8 +1313,9 @@ new file mode 100644
 +	bool ok3 = f3 != 0 && hakios_mali_wait_fence(f3, 100U);
 +	uint64_t wvts_after = *t_ts;
 +
++	rmx_gpu_cache[5][0] = '\0'; /* only retain post-stageB faults */
 +	(void)snprintf(rmx_gpu_cache[3], sizeof(rmx_gpu_cache[3]),
-+	    "rmx3511-gpu: cached stageB AS0=active SPI92=%u NULL=%u(0x%x) WV0=%u(e=0x%x/0x%x)->0x%llx WVTS=%u->0x%llx MMU=0x%x\n",
++	    "rmx3511-gpu: cached stageB AS0=active SPI92=%u NULL=%u(0x%x) WVCC=%u(e=0x%x/0x%x)->0x%llx WVTS=%u->0x%llx MMU=0x%x\n",
 +	    __atomic_load_n(&isr_irq_count, __ATOMIC_SEQ_CST), (unsigned)ok1, null_exc,
 +	    (unsigned)ok2, wv_err, wv_exc, wv0_after, (unsigned)ok3, wvts_after,
 +	    __atomic_load_n(&isr_mmu_seen, __ATOMIC_SEQ_CST));

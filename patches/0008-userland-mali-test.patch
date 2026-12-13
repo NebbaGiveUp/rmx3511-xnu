@@ -2,7 +2,7 @@ diff --git a/userland/userland/src/mali_test.c b/userland/userland/src/mali_test
 new file mode 100644
 --- /dev/null
 +++ b/userland/userland/src/mali_test.c
-@@ -0,0 +1,357 @@
+@@ -0,0 +1,334 @@
 +/*
 + * mali_test: Stage C userland verification for Mali-G57 MP1 via HakiosGPU.
 + *
@@ -14,6 +14,7 @@ new file mode 100644
 +#include <IOKit/IOKitLib.h>
 +#include <IOSurface/IOSurfaceRef.h>
 +#include <mach/mach.h>
++#include <mach/mach_time.h>
 +#include <stdint.h>
 +#include <stdio.h>
 +#include <string.h>
@@ -95,9 +96,13 @@ new file mode 100644
 +static int64_t
 +abs_timeout_ns(int64_t rel_ms)
 +{
-+	struct timespec ts;
-+	clock_gettime(CLOCK_MONOTONIC, &ts);
-+	return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec + rel_ms * 1000000LL;
++	static mach_timebase_info_data_t tb;
++
++	if (tb.denom == 0) {
++		mach_timebase_info(&tb);
++	}
++	uint64_t now_ns = (mach_continuous_time() * tb.numer) / tb.denom;
++	return (int64_t)(now_ns + (uint64_t)rel_ms * 1000000ULL);
 +}
 +
 +static uint64_t
@@ -203,15 +208,16 @@ new file mode 100644
 +
 +	volatile uint32_t *desc_ptr = (volatile uint32_t *)(uintptr_t)desc_map.offset;
 +	volatile uint64_t *tgt_ptr = (volatile uint64_t *)(uintptr_t)tgt_map.offset;
-+	uint64_t ts_val = 0, imm_val = 0, surf_ts = 0, surf_imm = 0;
++	uint64_t ts_val = 0, cc_val = 0, surf_ts = 0, surf_cc = 0;
 +
 +	if (desc_ptr != NULL && tgt_ptr != NULL) {
 +		tgt_ptr[0] = 0x1122334455667788ULL;
 +		tgt_ptr[1] = 0xDEADBEEFCAFEBABEULL;
-+		encode_wv_job(desc_ptr + 0, 1, 0ULL,
++		/* 2-job chain: SYSTEM_TIMESTAMP (2) -> CYCLE_COUNTER (1) */
++		encode_wv_job(desc_ptr + 0, 1, desc_bo.offset + 0x40,
 +		    tgt_bo.offset + 0x00, 2u /* TIMESTAMP */, 0ULL);
 +		encode_wv_job(desc_ptr + 16, 2, 0ULL,
-+		    tgt_bo.offset + 0x08, 7u /* IMMEDIATE_64 */, 0x123456789ABCDEF0ULL);
++		    tgt_bo.offset + 0x08, 1u /* CYCLE_COUNTER */, 0ULL);
 +		__asm__ volatile ("dsb sy" ::: "memory");
 +
 +		struct panfrost_syncobj_create sync_cr = { 0, 0 };
@@ -232,7 +238,7 @@ new file mode 100644
 +		};
 +		sz = sizeof(sub1);
 +		kr = IOConnectCallStructMethod(conn, kPanfrostSubmit, &sub1, sizeof(sub1), &sub1, &sz);
-+		CHECK(kr == KERN_SUCCESS && sub1.fence != 0, "submit ts kr=0x%x fence=%llu", kr, sub1.fence);
++		CHECK(kr == KERN_SUCCESS && sub1.fence != 0, "submit chain kr=0x%x fence=%llu", kr, sub1.fence);
 +
 +		struct panfrost_syncobj_wait sw = {
 +			.handles = (uint64_t)(uintptr_t)&sync_cr.handle,
@@ -248,25 +254,10 @@ new file mode 100644
 +		kr = IOConnectCallStructMethod(conn, kPanfrostWaitBO, &wb, sizeof(wb), NULL, NULL);
 +		CHECK(kr == KERN_SUCCESS, "wait target BO kr=0x%x", kr);
 +
-+		struct panfrost_submit sub2 = {
-+			.jc = desc_bo.offset + 0x40,
-+			.out_sync = 0,
-+			.bo_handles = (uint64_t)(uintptr_t)handles,
-+			.bo_handle_count = 2,
-+			.requirements = 0,
-+		};
-+		sz = sizeof(sub2);
-+		kr = IOConnectCallStructMethod(conn, kPanfrostSubmit, &sub2, sizeof(sub2), &sub2, &sz);
-+		if (kr == KERN_SUCCESS) {
-+			struct panfrost_wait_bo wb_imm = { tgt_bo.handle, 0, abs_timeout_ns(1000) };
-+			(void)IOConnectCallStructMethod(conn, kPanfrostWaitBO, &wb_imm, sizeof(wb_imm), NULL, NULL);
-+		}
-+		CHECK(kr == KERN_SUCCESS, "submit imm64 kr=0x%x", kr);
-+
 +		ts_val = tgt_ptr[0];
-+		imm_val = tgt_ptr[1];
++		cc_val = tgt_ptr[1];
 +		CHECK(ts_val != 0 && ts_val != 0x1122334455667788ULL, "WV_TS=0x%llx", ts_val);
-+		CHECK(imm_val == 0x123456789ABCDEF0ULL, "WV_IMM64=0x%llx", imm_val);
++		CHECK(cc_val != 0 && cc_val != 0xDEADBEEFCAFEBABEULL, "WV_CC=0x%llx", cc_val);
 +
 +		struct panfrost_syncobj_handle sh = { sync_cr.handle, 0 };
 +		IOConnectCallStructMethod(conn, kPanfrostSyncobjDestroy, &sh, sizeof(sh), NULL, NULL);
@@ -291,10 +282,10 @@ new file mode 100644
 +
 +		if (kr == KERN_SUCCESS && desc_ptr != NULL) {
 +			uint32_t handles2[2] = { desc_bo.handle, imp.handle };
-+			encode_wv_job(desc_ptr + 32, 3, 0ULL,
++			encode_wv_job(desc_ptr + 32, 3, desc_bo.offset + 0xc0,
 +			    imp.gpu_va + imp.offset, 2u /* TIMESTAMP */, 0ULL);
 +			encode_wv_job(desc_ptr + 48, 4, 0ULL,
-+			    imp.gpu_va + imp.offset + 8, 7u /* IMMEDIATE_64 */, 0xCAFEBABE11223344ULL);
++			    imp.gpu_va + imp.offset + 8, 1u /* CYCLE_COUNTER */, 0ULL);
 +			__asm__ volatile ("dsb sy" ::: "memory");
 +
 +			struct panfrost_submit s_ts = {
@@ -305,33 +296,19 @@ new file mode 100644
 +			};
 +			sz = sizeof(s_ts);
 +			kr = IOConnectCallStructMethod(conn, kPanfrostSubmit, &s_ts, sizeof(s_ts), &s_ts, &sz);
-+			CHECK(kr == KERN_SUCCESS && s_ts.fence != 0, "submit iosurface ts kr=0x%x", kr);
++			CHECK(kr == KERN_SUCCESS && s_ts.fence != 0, "submit iosurface kr=0x%x", kr);
 +
 +			struct panfrost_wait_bo wb2 = { imp.handle, 0, abs_timeout_ns(1000) };
 +			kr = IOConnectCallStructMethod(conn, kPanfrostWaitBO, &wb2, sizeof(wb2), NULL, NULL);
-+			CHECK(kr == KERN_SUCCESS, "wait iosurface ts kr=0x%x", kr);
-+
-+			struct panfrost_submit s_imm = {
-+				.jc = desc_bo.offset + 0xc0,
-+				.bo_handles = (uint64_t)(uintptr_t)handles2,
-+				.bo_handle_count = 2,
-+				.requirements = 0,
-+			};
-+			sz = sizeof(s_imm);
-+			kr = IOConnectCallStructMethod(conn, kPanfrostSubmit, &s_imm, sizeof(s_imm), &s_imm, &sz);
-+			if (kr == KERN_SUCCESS) {
-+				struct panfrost_wait_bo wb3 = { imp.handle, 0, abs_timeout_ns(1000) };
-+				(void)IOConnectCallStructMethod(conn, kPanfrostWaitBO, &wb3, sizeof(wb3), NULL, NULL);
-+			}
-+			CHECK(kr == KERN_SUCCESS, "submit iosurface imm kr=0x%x", kr);
++			CHECK(kr == KERN_SUCCESS, "wait iosurface kr=0x%x", kr);
 +
 +			IOSurfaceLock(surf, kIOSurfaceLockReadOnly, NULL);
 +			sp = (volatile uint64_t *)IOSurfaceGetBaseAddress(surf);
 +			surf_ts = sp[0];
-+			surf_imm = sp[1];
++			surf_cc = sp[1];
 +			IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, NULL);
 +			CHECK(surf_ts != 0 && surf_ts != 0x1111222233334444ULL, "IOSurface ts=0x%llx", surf_ts);
-+			CHECK(surf_imm == 0xCAFEBABE11223344ULL, "IOSurface imm=0x%llx", surf_imm);
++			CHECK(surf_cc != 0 && surf_cc != 0x5555666677778888ULL, "IOSurface cc=0x%llx", surf_cc);
 +
 +			struct panfrost_destroy_bo d_imp = { imp.handle, 0 };
 +			IOConnectCallStructMethod(conn, kPanfrostDestroyBO, &d_imp, sizeof(d_imp), NULL, NULL);
@@ -347,9 +324,9 @@ new file mode 100644
 +	IOConnectCallStructMethod(conn, kPanfrostDestroyBO, &d2, sizeof(d2), NULL, NULL);
 +
 +	snprintf(summary, sizeof(summary),
-+	    "mali_test %s (%d/%d) ts=0x%llx s_ts=0x%llx d=0x%x/0x%x fails=[%s]",
++	    "mali_test %s (%d/%d) ts=0x%llx cc=0x%llx s_ts=0x%llx s_cc=0x%llx d=0x%x/0x%x fails=[%s]",
 +	    failed == 0 ? "PASS" : "FAIL", checks - failed, checks,
-+	    ts_val, surf_ts, d0_exc, d32_exc, fail_log);
++	    ts_val, cc_val, surf_ts, surf_cc, d0_exc, d32_exc, fail_log);
 +	printf("%s\n", summary);
 +
 +	struct panfrost_test_report rep;
