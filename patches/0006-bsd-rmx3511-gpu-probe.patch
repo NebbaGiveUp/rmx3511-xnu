@@ -70,7 +70,7 @@ diff --git a/bsd/dev/board/rmx3511_gpu.c b/bsd/dev/board/rmx3511_gpu.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/board/rmx3511_gpu.c
-@@ -0,0 +1,1267 @@
+@@ -0,0 +1,1273 @@
 +/*
 + * Realme C35 (RMX3511 / Unisoc T616 ums9230) ARM Mali-G57 MP1 (Valhall JM)
 + * kernel driver (Stages A, B, and C):
@@ -110,6 +110,7 @@ new file mode 100644
 +extern void gic_v3_spi_detach(uint32_t intid);
 +extern void gic_v3_spi_mask(uint32_t intid);
 +extern void gic_v3_spi_unmask(uint32_t intid);
++extern void HakiosGPUStart(void);
 +
 +HAKIOS_DEFINE_SAY(ml_get_interrupts_enabled())
 +
@@ -1284,11 +1285,14 @@ new file mode 100644
 +
 +	*t_zero = 0xDEADBEEFCAFEBABEULL;
 +	__asm__ volatile ("dsb sy" ::: "memory");
++	__atomic_store_n(&isr_slot_err[1], 0U, __ATOMIC_SEQ_CST);
 +	mali_fill_desc(d_imm, MALI_JOB_TYPE_WRITE_VALUE, 2U, MALI_TEST_TARGET_VA,
-+	    MALI_WV_TYPE_IMM64, 0ULL);
++	    MALI_WV_TYPE_IMM64, 0x123456789ABCDEF0ULL);
 +	uint64_t f2 = hakios_mali_submit(MALI_TEST_DESC_VA + 0x40ULL, 0U, &fault);
 +	bool ok2 = f2 != 0 && hakios_mali_wait_fence(f2, 100U);
 +	uint64_t wv0_after = *t_zero;
++	uint32_t wv_err = __atomic_load_n(&isr_slot_err[1], __ATOMIC_SEQ_CST);
++	uint32_t wv_exc = d_imm[0];
 +
 +	wr(v_mali + MALI_GPU_COMMAND, MALI_CMD_CYCLE_COUNT_START);
 +	*t_ts = 0x1122334455667788ULL;
@@ -1300,9 +1304,9 @@ new file mode 100644
 +	uint64_t wvts_after = *t_ts;
 +
 +	(void)snprintf(rmx_gpu_cache[3], sizeof(rmx_gpu_cache[3]),
-+	    "rmx3511-gpu: cached stageB AS0=active SPI92=%u NULL=%u(0x%x) WV0=%u->0x%llx WVTS=%u->0x%llx MMU=0x%x\n",
++	    "rmx3511-gpu: cached stageB AS0=active SPI92=%u NULL=%u(0x%x) WV0=%u(e=0x%x/0x%x)->0x%llx WVTS=%u->0x%llx MMU=0x%x\n",
 +	    __atomic_load_n(&isr_irq_count, __ATOMIC_SEQ_CST), (unsigned)ok1, null_exc,
-+	    (unsigned)ok2, wv0_after, (unsigned)ok3, wvts_after,
++	    (unsigned)ok2, wv_err, wv_exc, wv0_after, (unsigned)ok3, wvts_after,
 +	    __atomic_load_n(&isr_mmu_seen, __ATOMIC_SEQ_CST));
 +	say("%s", rmx_gpu_cache[3]);
 +	return true;
@@ -1335,6 +1339,8 @@ new file mode 100644
 +	}
 +	rmx_gpu_clock_on();
 +	if (rmx_mali_probe()) {
-+		(void)rmx_gpu_stageb_init();
++		if (rmx_gpu_stageb_init()) {
++			HakiosGPUStart();
++		}
 +	}
 +}
