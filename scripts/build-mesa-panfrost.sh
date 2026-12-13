@@ -151,15 +151,17 @@ for d in "$LIBDIR"/lib*.dylib; do
 done
 
 echo "[6/6] Building Gate D1 gl_test..."
+ln -sf libdrm.2.dylib "$LIBDIR/libdrm.dylib"
 "$CC" -arch arm64 -isysroot "$SDK" -mios-version-min=16.0 -Os -Wall -Wextra \
     -I"$DESTDIR/hakios/include" \
-    -L"$LIBDIR" -lEGL -lGLESv2 \
+    -L"$LIBDIR" -lEGL -lGLESv2 -ldrm \
     -framework IOKit -framework CoreFoundation \
     -Wl,-adhoc_codesign \
     -o "$DESTDIR/hakios/bin/gl_test" \
     "$C35_ROOT/tests/gl_test.c"
 "$INSTALL_NAME_TOOL" -change "@rpath/libEGL.1.dylib" "/hakios/lib/libEGL.1.dylib" "$DESTDIR/hakios/bin/gl_test" || true
 "$INSTALL_NAME_TOOL" -change "@rpath/libGLESv2.2.dylib" "/hakios/lib/libGLESv2.2.dylib" "$DESTDIR/hakios/bin/gl_test" || true
+"$INSTALL_NAME_TOOL" -change "@rpath/libdrm.2.dylib" "/hakios/lib/libdrm.2.dylib" "$DESTDIR/hakios/bin/gl_test" || true
 "$STRIP" -x "$DESTDIR/hakios/bin/gl_test" || true
 "$CODESIGN" -fs - "$DESTDIR/hakios/bin/gl_test" >/dev/null 2>&1 || true
 

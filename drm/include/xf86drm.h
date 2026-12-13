@@ -169,6 +169,8 @@ void *hakios_drm_bo_mmap(int fd, uint32_t handle, off_t bo_offset, size_t size);
 int hakios_drm_munmap(void *addr, size_t size);
 int hakios_drm_import_iosurface(int fd, uint32_t surface_id, uint32_t flags,
                                 struct hakios_panfrost_iosurface *out);
+void hakios_drm_get_stats(uint32_t *sub_calls, uint32_t *sub_ok,
+                          uint32_t *sub_err, int *last_errno);
 
 #ifdef __cplusplus
 }

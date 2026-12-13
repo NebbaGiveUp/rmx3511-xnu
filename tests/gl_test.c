@@ -17,6 +17,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+extern void hakios_drm_get_stats(uint32_t *sub_calls, uint32_t *sub_ok,
+                                 uint32_t *sub_err, int *last_errno);
+
 #define kPanfrostTestReport 0x10c
 
 struct panfrost_test_report {
@@ -273,10 +276,14 @@ main(int argc, char **argv)
 	bool mid_ok = mid[0] > 40 && mid[1] > 40 && mid[2] > 40 && mid[3] >= 250;
 	bool top_ok = top[0] > 140 && top[1] < 60 && top[2] < 60 && top[3] >= 250;
 
+	uint32_t sc = 0, sok = 0, serr = 0;
+	int lerr = 0;
+	hakios_drm_get_stats(&sc, &sok, &serr, &lerr);
+
 	if (gl_err == GL_NO_ERROR && bg_ok && mid_ok && top_ok) {
 		snprintf(msg, sizeof(msg),
-		         "gl_test PASS renderer='%s' ver='%s' nonbg=%u bg=%02x%02x%02x%02x mid=%02x%02x%02x top=%02x%02x%02x",
-		         renderer, version ? version : "?", nonbg,
+		         "gl_test PASS renderer='%s' ver='%s' drm=%u/%u/%u(e%d) nonbg=%u bg=%02x%02x%02x%02x mid=%02x%02x%02x top=%02x%02x%02x",
+		         renderer, version ? version : "?", sc, sok, serr, lerr, nonbg,
 		         bg[0], bg[1], bg[2], bg[3],
 		         mid[0], mid[1], mid[2],
 		         top[0], top[1], top[2]);
@@ -284,8 +291,8 @@ main(int argc, char **argv)
 		report_to_ramoops(msg);
 	} else {
 		snprintf(msg, sizeof(msg),
-		         "gl_test FAIL err=0x%x nonbg=%u bg=%02x%02x%02x%02x mid=%02x%02x%02x top=%02x%02x%02x",
-		         gl_err, nonbg,
+		         "gl_test FAIL err=0x%x drm=%u/%u/%u(e%d) nonbg=%u bg=%02x%02x%02x%02x mid=%02x%02x%02x top=%02x%02x%02x",
+		         gl_err, sc, sok, serr, lerr, nonbg,
 		         bg[0], bg[1], bg[2], bg[3],
 		         mid[0], mid[1], mid[2],
 		         top[0], top[1], top[2]);

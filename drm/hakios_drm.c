@@ -193,6 +193,10 @@ static struct bo_entry g_bos[HAKIOS_MAX_BOS];
 static struct map_entry g_maps[HAKIOS_MAX_MAPS];
 static struct syncobj_entry g_syncobjs[HAKIOS_MAX_SYNCOBJS];
 static struct shadow_fd_entry g_shadow_fds[HAKIOS_MAX_FDS];
+static uint32_t g_sub_calls;
+static uint32_t g_sub_ok;
+static uint32_t g_sub_err;
+static int g_sub_last_errno;
 
 static io_connect_t
 ensure_connection_locked(void)
@@ -872,6 +876,13 @@ drmIoctl(int fd, unsigned long request, void *arg)
 		};
 		__asm__ volatile("dsb sy" ::: "memory");
 		int r = call_struct(kPanfrostSubmit, &kreq, sizeof(kreq), &kreq, sizeof(kreq));
+		g_sub_calls++;
+		if (r == 0) {
+			g_sub_ok++;
+		} else {
+			g_sub_err++;
+			g_sub_last_errno = errno;
+		}
 		if (r == 0 && u->out_sync != 0) {
 			uint32_t first_bo = 0;
 			if (u->bo_handle_count > 0 && u->bo_handles != 0) {
@@ -1289,4 +1300,14 @@ hakios_drm_import_iosurface(int fd, uint32_t surface_id, uint32_t flags,
 	*out = kreq;
 	bo_track(kreq.handle, kreq.gpu_va, kreq.size);
 	return 0;
+}
+
+void
+hakios_drm_get_stats(uint32_t *sub_calls, uint32_t *sub_ok,
+                     uint32_t *sub_err, int *last_errno)
+{
+	if (sub_calls) *sub_calls = g_sub_calls;
+	if (sub_ok) *sub_ok = g_sub_ok;
+	if (sub_err) *sub_err = g_sub_err;
+	if (last_errno) *last_errno = g_sub_last_errno;
 }
