@@ -213,11 +213,11 @@ new file mode 100644
 +	if (desc_ptr != NULL && tgt_ptr != NULL) {
 +		tgt_ptr[0] = 0x1122334455667788ULL;
 +		tgt_ptr[1] = 0xDEADBEEFCAFEBABEULL;
-+		/* 2-job chain: SYSTEM_TIMESTAMP (2) -> CYCLE_COUNTER (1) */
++		/* 2-job chain: SYSTEM_TIMESTAMP (2) -> SYSTEM_TIMESTAMP (2) */
 +		encode_wv_job(desc_ptr + 0, 1, desc_bo.offset + 0x40,
 +		    tgt_bo.offset + 0x00, 2u /* TIMESTAMP */, 0ULL);
 +		encode_wv_job(desc_ptr + 16, 2, 0ULL,
-+		    tgt_bo.offset + 0x08, 1u /* CYCLE_COUNTER */, 0ULL);
++		    tgt_bo.offset + 0x08, 2u /* TIMESTAMP */, 0ULL);
 +		__asm__ volatile ("dsb sy" ::: "memory");
 +
 +		struct panfrost_syncobj_create sync_cr = { 0, 0 };
@@ -285,7 +285,7 @@ new file mode 100644
 +			encode_wv_job(desc_ptr + 32, 3, desc_bo.offset + 0xc0,
 +			    imp.gpu_va + imp.offset, 2u /* TIMESTAMP */, 0ULL);
 +			encode_wv_job(desc_ptr + 48, 4, 0ULL,
-+			    imp.gpu_va + imp.offset + 8, 1u /* CYCLE_COUNTER */, 0ULL);
++			    imp.gpu_va + imp.offset + 8, 2u /* TIMESTAMP */, 0ULL);
 +			__asm__ volatile ("dsb sy" ::: "memory");
 +
 +			struct panfrost_submit s_ts = {
