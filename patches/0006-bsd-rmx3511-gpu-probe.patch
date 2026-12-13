@@ -70,7 +70,7 @@ diff --git a/bsd/dev/board/rmx3511_gpu.c b/bsd/dev/board/rmx3511_gpu.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/board/rmx3511_gpu.c
-@@ -0,0 +1,1273 @@
+@@ -0,0 +1,1281 @@
 +/*
 + * Realme C35 (RMX3511 / Unisoc T616 ums9230) ARM Mali-G57 MP1 (Valhall JM)
 + * kernel driver (Stages A, B, and C):
@@ -316,12 +316,12 @@ new file mode 100644
 +static LCK_MTX_DECLARE(mali_slot_lock1, &mali_lck_grp);
 +static LCK_MTX_DECLARE(mali_cache_lock, &mali_lck_grp);
 +
-+static char rmx_gpu_cache[5][320];
++static char rmx_gpu_cache[6][320];
 +
 +void
 +hakios_rmx3511_gpu_dump_cached(void)
 +{
-+	for (uint32_t i = 0; i < 5U; i++) {
++	for (uint32_t i = 0; i < 6U; i++) {
 +		if (rmx_gpu_cache[i][0] != '\0') {
 +			say("%s", rmx_gpu_cache[i]);
 +		}
@@ -814,6 +814,11 @@ new file mode 100644
 +hakios_mali_mapped(void)
 +{
 +	__asm__ volatile ("dsb sy" ::: "memory");
++	if (mali_is_ready) {
++		lck_mtx_lock(&mali_mmu_lock);
++		mali_as0_flush_pt_locked(0ULL, (1ULL << 48));
++		lck_mtx_unlock(&mali_mmu_lock);
++	}
 +}
 +
 +bool
@@ -1004,7 +1009,8 @@ new file mode 100644
 +static bool
 +mali_recover_hw(const char *why)
 +{
-+	say("rmx3511-gpu: recover(%s) js0=0x%x(0x%08x%08x) js1=0x%x(0x%08x%08x) as0=0x%x(0x%08x%08x)\n",
++	(void)snprintf(rmx_gpu_cache[5], sizeof(rmx_gpu_cache[5]),
++	    "rmx3511-gpu: recover(%s) js0=0x%x(0x%08x%08x) js1=0x%x(0x%08x%08x) isr=0x%x/%x as0=0x%x(0x%08x%08x)\n",
 +	    why,
 +	    rd(v_mali + MALI_JS_REG(0, MALI_JS_STATUS)),
 +	    rd(v_mali + MALI_JS_REG(0, MALI_JS_HEAD_HI)),
@@ -1012,9 +1018,11 @@ new file mode 100644
 +	    rd(v_mali + MALI_JS_REG(1, MALI_JS_STATUS)),
 +	    rd(v_mali + MALI_JS_REG(1, MALI_JS_HEAD_HI)),
 +	    rd(v_mali + MALI_JS_REG(1, MALI_JS_HEAD_LO)),
++	    isr_slot_err[1], isr_mmu_fault_st,
 +	    rd(v_mali + MALI_AS0_FAULTSTATUS),
 +	    rd(v_mali + MALI_AS0_FAULTADDR_HI),
 +	    rd(v_mali + MALI_AS0_FAULTADDR_LO));
++	say("%s", rmx_gpu_cache[5]);
 +
 +	(void)mali_soft_reset();
 +	(void)mali_power_all_domains(NULL, NULL, NULL);

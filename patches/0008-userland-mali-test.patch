@@ -2,7 +2,7 @@ diff --git a/userland/userland/src/mali_test.c b/userland/userland/src/mali_test
 new file mode 100644
 --- /dev/null
 +++ b/userland/userland/src/mali_test.c
-@@ -0,0 +1,346 @@
+@@ -0,0 +1,357 @@
 +/*
 + * mali_test: Stage C userland verification for Mali-G57 MP1 via HakiosGPU.
 + *
@@ -74,13 +74,21 @@ new file mode 100644
 +struct panfrost_test_report { char line[256]; };
 +
 +static int checks, failed;
++static char fail_log[128];
++static size_t fail_len;
 +
 +#define CHECK(cond, ...) do { \
 +	checks++; \
 +	if (!(cond)) { \
 +		failed++; \
-+		printf("mali_test: FAIL: " __VA_ARGS__); \
-+		printf("\n"); \
++		char _msg[64]; \
++		snprintf(_msg, sizeof(_msg), __VA_ARGS__); \
++		printf("mali_test: FAIL: %s\n", _msg); \
++		if (fail_len + 2 < sizeof(fail_log)) { \
++			int _n = snprintf(fail_log + fail_len, sizeof(fail_log) - fail_len, \
++			    "%s#%d:%s", fail_len ? "," : "", checks, _msg); \
++			if (_n > 0) fail_len += (size_t)_n < sizeof(fail_log) - fail_len ? (size_t)_n : sizeof(fail_log) - fail_len - 1; \
++		} \
 +	} \
 +} while (0)
 +
@@ -331,14 +339,17 @@ new file mode 100644
 +		CFRelease(surf);
 +	}
 +
++	uint32_t d0_exc = desc_ptr ? desc_ptr[0] : 0xdeadU;
++	uint32_t d32_exc = desc_ptr ? desc_ptr[32] : 0xdeadU;
++
 +	struct panfrost_destroy_bo d1 = { desc_bo.handle, 0 }, d2 = { tgt_bo.handle, 0 };
 +	IOConnectCallStructMethod(conn, kPanfrostDestroyBO, &d1, sizeof(d1), NULL, NULL);
 +	IOConnectCallStructMethod(conn, kPanfrostDestroyBO, &d2, sizeof(d2), NULL, NULL);
 +
 +	snprintf(summary, sizeof(summary),
-+	    "mali_test %s (%d/%d) ts=0x%llx imm=0x%llx s_ts=0x%llx s_imm=0x%llx tls=0x%llx afbc=0x%llx",
++	    "mali_test %s (%d/%d) ts=0x%llx s_ts=0x%llx d=0x%x/0x%x fails=[%s]",
 +	    failed == 0 ? "PASS" : "FAIL", checks - failed, checks,
-+	    ts_val, imm_val, surf_ts, surf_imm, tls, afbc);
++	    ts_val, surf_ts, d0_exc, d32_exc, fail_log);
 +	printf("%s\n", summary);
 +
 +	struct panfrost_test_report rep;
