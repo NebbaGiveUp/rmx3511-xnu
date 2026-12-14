@@ -100,7 +100,7 @@ PY
              llvm-objdump --macho --exports-trie "$MESA_OUT/lib/libGLESv2.2.dylib"                  | grep -oE "_gl[A-Za-z0-9_]+" | sed "s/^_//" | sort -u > "$W/obj/exported-gl.txt"
              python3 "$US/mkeagl.py" "$US/src/eagl_slots.txt" "$GL_XML" "$W/obj/exported-gl.txt" "$US/src/eagl.c" > "$W/obj/eagl_gen.h"
              python3 "$REPO_DIR/gl/prep-eagl.py" "$US/src/eagl.c" "$W/obj/eagl.c"
-             "${XNU_DYN[@]}" -dynamiclib -install_name /hakios/lib/libhakios-gl.dylib                  -I"$W/obj" -I"$US/src" -I"$MESA_OUT/include"                  -framework CoreFoundation -framework IOKit -framework IOSurface -lobjc                  "$MESA_OUT/lib/libEGL.1.dylib" "$MESA_OUT/lib/libGLESv2.2.dylib"                  -o "$W/root/lib/libhakios-gl.dylib"                  "$W/obj/eagl.c" "$REPO_DIR/gl/gl_panfrost.c"
+             "${XNU_DYN[@]}" -dynamiclib -install_name /hakios/lib/libhakios-gl.dylib                  -I"$W/obj" -I"$US/src" -I"$MESA_OUT/include"                  -framework CoreFoundation -framework IOKit -framework IOSurface -lobjc                  -I"$REPO_DIR/drm/include" -I"$XNU_ROOT/xnu-12377-hakios-deps/build/mesa/mesa-25.0.7/include" "$MESA_OUT/lib/libEGL.1.dylib" "$MESA_OUT/lib/libGLESv2.2.dylib" "$MESA_OUT/lib/libdrm.2.dylib"                  -o "$W/root/lib/libhakios-gl.dylib"                  "$W/obj/eagl.c" "$REPO_DIR/gl/gl_panfrost.c"
          fi
      fi
         chmod 755 "$W/root/lib/"*.dylib

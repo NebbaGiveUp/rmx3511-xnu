@@ -1288,6 +1288,14 @@ hakios_drm_import_iosurface(int fd, uint32_t surface_id, uint32_t flags,
 	return 0;
 }
 
+uint64_t
+hakios_drm_bo_size(int fd, uint32_t handle)
+{
+	(void)fd;
+	uint64_t sz = 0;
+	return bo_lookup(handle, NULL, &sz) ? sz : 0;
+}
+
 void
 hakios_drm_get_stats(uint32_t *sub_calls, uint32_t *sub_ok,
                      uint32_t *sub_err, int *last_errno)

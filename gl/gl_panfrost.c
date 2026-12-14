@@ -15,6 +15,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+#include <xf86drm.h>
 
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
@@ -219,7 +221,52 @@ hakios_gl_library(void)
 int
 hakios_gl_surface_texture(struct hakios_gl *gl, uint32_t surface)
 {
-        (void)gl;
-        (void)surface;
-        return 0;
+        static PFNEGLCREATEIMAGEKHRPROC p_create_img;
+        static PFNEGLDESTROYIMAGEKHRPROC p_destroy_img;
+        static void (*p_img_target)(unsigned target, void *image);
+        static int resolved;
+        static unsigned ok_logs, fail_logs;
+
+        if (gl == NULL || surface == 0) return 0;
+        if (!resolved) {
+                resolved = 1;
+                p_create_img = (PFNEGLCREATEIMAGEKHRPROC)eglGetProcAddress("eglCreateImageKHR");
+                p_destroy_img = (PFNEGLDESTROYIMAGEKHRPROC)eglGetProcAddress("eglDestroyImageKHR");
+                p_img_target = (void (*)(unsigned, void *))eglGetProcAddress("glEGLImageTargetTexture2DOES");
+                panfrost_report("d2b procs create=%d destroy=%d target=%d", p_create_img != NULL, p_destroy_img != NULL, p_img_target != NULL);
+        }
+        if (!p_create_img || !p_destroy_img || !p_img_target) return 0;
+
+        struct hakios_panfrost_iosurface info;
+        memset(&info, 0, sizeof(info));
+        if (hakios_drm_import_iosurface(-1, surface, 0, &info) < 0) {
+                if (++fail_logs <= 8) panfrost_report("d2b import FAIL sid=%u", surface);
+                return 0;
+        }
+        int prime_fd = -1;
+        if (drmPrimeHandleToFD(-1, info.handle, 0, &prime_fd) < 0 || prime_fd < 0) {
+                if (++fail_logs <= 8) panfrost_report("d2b prime FAIL sid=%u h=%u", surface, info.handle);
+                return 0;
+        }
+        const EGLint attribs[] = {
+                EGL_WIDTH, (EGLint)info.width,
+                EGL_HEIGHT, (EGLint)info.height,
+                EGL_LINUX_DRM_FOURCC_EXT, 0x34325241, /* DRM_FORMAT_ARGB8888 (BGRA8888 LE) */
+                EGL_DMA_BUF_PLANE0_FD_EXT, prime_fd,
+                EGL_DMA_BUF_PLANE0_OFFSET_EXT, (EGLint)info.offset,
+                EGL_DMA_BUF_PLANE0_PITCH_EXT, (EGLint)info.row_bytes,
+                EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT, 0,
+                EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT, 0,
+                EGL_NONE
+        };
+        EGLImageKHR img = p_create_img(gl->dpy, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, NULL, attribs);
+        close(prime_fd);
+        if (img == EGL_NO_IMAGE_KHR) {
+                if (++fail_logs <= 8) panfrost_report("d2b eglCreateImage FAIL sid=%u %ux%u pitch=%u off=%u err=0x%x", surface, info.width, info.height, info.row_bytes, info.offset, (unsigned)eglGetError());
+                return 0;
+        }
+        p_img_target(0x0DE1 /* GL_TEXTURE_2D */, img);
+        p_destroy_img(gl->dpy, img);
+        if (++ok_logs <= 8) panfrost_report("d2b zero-copy OK sid=%u %ux%u pitch=%u", surface, info.width, info.height, info.row_bytes);
+        return 1;
 }

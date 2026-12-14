@@ -1,5 +1,5 @@
 diff --git a/iokit/Kernel/BoardGPU.cpp b/iokit/Kernel/BoardGPU.cpp
-index 8f4aeb1..0f84ec7 100644
+index 8f4aeb1..50461a3 100644
 --- a/iokit/Kernel/BoardGPU.cpp
 +++ b/iokit/Kernel/BoardGPU.cpp
 @@ -74,12 +74,79 @@ static void gpuSayWhose(void);
@@ -178,16 +178,24 @@ index 8f4aeb1..0f84ec7 100644
  
  struct hakios_surface {
  	uint32_t surface;                       /* the IOSurface's ID */
-@@ -351,7 +500,7 @@ MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds)
+@@ -350,9 +499,13 @@ MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds)
+ 	bool done = true;
  
  	if (fence != 0 && gGPULock != NULL) {
- 		IOLockLock(gGPULock);
+-		IOLockLock(gGPULock);
 -		done = !hakios_gpu_ready() || gpuWait(fence, milliseconds);
-+		done = !gpuReady() || (hakios_mali_ready() ? true : gpuWait(fence, milliseconds));
- 		IOLockUnlock(gGPULock);
+-		IOLockUnlock(gGPULock);
++		if (hakios_mali_ready()) {
++			done = hakios_mali_wait_fence((uint64_t)fence, milliseconds);
++		} else {
++			IOLockLock(gGPULock);
++			done = !gpuReady() || gpuWait(fence, milliseconds);
++			IOLockUnlock(gGPULock);
++		}
  	}
  	return done;
-@@ -400,6 +549,22 @@ millisecondsUntil(const struct msm_timespec * when)
+ }
+@@ -400,6 +553,22 @@ millisecondsUntil(const struct msm_timespec * when)
  	return (uint64_t) left / NSEC_PER_MSEC > GPU_PATIENCE_MS ? GPU_PATIENCE_MS : (uint64_t) left / NSEC_PER_MSEC;
  }
  
@@ -210,7 +218,7 @@ index 8f4aeb1..0f84ec7 100644
  /*
   * A wait that was to end at a time that had passed when it was asked for, and the GPU was not
   * done: whoever asked goes on as if it were (a picture is shown half drawn). That is what comes
-@@ -474,7 +639,11 @@ void
+@@ -474,7 +643,11 @@ void
  HakiosGPUStop(void)
  {
  	IOLockLock(gGPULock);
@@ -223,7 +231,7 @@ index 8f4aeb1..0f84ec7 100644
  	IOLockUnlock(gGPULock);
  }
  
-@@ -494,6 +663,8 @@ struct gpu_buffer {
+@@ -494,6 +667,8 @@ struct gpu_buffer {
  	uint32_t                        fence;          /* the last submission that names it (0: none has) */
  	uint64_t                        flushSize;      /* what of it is pushed out of the cache, when not all (0: all) */
  	IOMemoryMap *                   map;            /* a kHakiosHost buffer's pages in the kernel (for the cache pushes) */
@@ -232,7 +240,7 @@ index 8f4aeb1..0f84ec7 100644
  	uint32_t                        flushed;        /* the submission (fFlushes) that last looked at it for the cache: once a submission */
  };
  
-@@ -510,6 +681,7 @@ struct gpu_left {
+@@ -510,6 +685,7 @@ struct gpu_left {
  	MiniIOSurface *                 surface;
  	bool                            client;
  	uint64_t                        address, size;
@@ -240,7 +248,7 @@ index 8f4aeb1..0f84ec7 100644
  	uint32_t                        fence, flags;
  };
  #define GPU_LEFT                64
-@@ -568,6 +740,8 @@ class HakiosGPUUserClient : public IOUserClient
+@@ -568,6 +744,8 @@ class HakiosGPUUserClient : public IOUserClient
  	uint32_t                fLeftCount, fLeftRoom;
  	struct gpu_kept         fKept[GPU_KEPT];
  	uint64_t                fKeptBytes;
@@ -249,7 +257,7 @@ index 8f4aeb1..0f84ec7 100644
  
  	struct gpu_buffer * buffer(uint32_t handle);
  	struct gpu_buffer * newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint64_t size, uint32_t flags, uint32_t * handle,
-@@ -585,6 +759,15 @@ class HakiosGPUUserClient : public IOUserClient
+@@ -585,6 +763,15 @@ class HakiosGPUUserClient : public IOUserClient
  	IOReturn gemInfo(struct msm_gem_info * request);
  	IOReturn submit(struct msm_gem_submit * request);
  	IOReturn show(const struct hakios_show * request);
@@ -265,7 +273,7 @@ index 8f4aeb1..0f84ec7 100644
  
  public:
  	bool says(uint64_t address, const char * which);
-@@ -812,7 +995,7 @@ HakiosGPUUserClient::initWithTask(task_t owningTask, void * securityID, UInt32 t
+@@ -812,7 +999,7 @@ HakiosGPUUserClient::initWithTask(task_t owningTask, void * securityID, UInt32 t
  bool
  HakiosGPUUserClient::start(IOService * provider)
  {
@@ -274,7 +282,7 @@ index 8f4aeb1..0f84ec7 100644
  		return false;
  	}
  	fBuffers = IONewZero(struct gpu_buffer, GPU_BUFFERS);
-@@ -864,11 +1047,17 @@ HakiosGPUUserClient::freeBuffer(struct gpu_buffer * slot)
+@@ -864,11 +1051,17 @@ HakiosGPUUserClient::freeBuffer(struct gpu_buffer * slot)
  	slot->memory = NULL;
  	slot->surface = NULL;
  	slot->map = NULL;
@@ -293,7 +301,7 @@ index 8f4aeb1..0f84ec7 100644
  
  	if (busy && fLeftCount == fLeftRoom) {
  		reap();                                 /* (those the GPU is done with by now make room first) */
-@@ -888,7 +1077,7 @@ HakiosGPUUserClient::freeBuffer(struct gpu_buffer * slot)
+@@ -888,7 +1081,7 @@ HakiosGPUUserClient::freeBuffer(struct gpu_buffer * slot)
  		}
  	}
  	if (busy && fLeftCount == fLeftRoom) {
@@ -302,7 +310,7 @@ index 8f4aeb1..0f84ec7 100644
  	}
  	if (busy && fLeftCount < fLeftRoom) {
  		struct gpu_left * left = &fLeft[fLeftCount++];
-@@ -899,6 +1088,7 @@ HakiosGPUUserClient::freeBuffer(struct gpu_buffer * slot)
+@@ -899,6 +1092,7 @@ HakiosGPUUserClient::freeBuffer(struct gpu_buffer * slot)
  		left->client = b->client;
  		left->address = b->address;
  		left->size = b->size;
@@ -310,7 +318,7 @@ index 8f4aeb1..0f84ec7 100644
  		left->fence = b->fence;
  		left->flags = b->flags;
  	} else {
-@@ -918,12 +1108,12 @@ HakiosGPUUserClient::freeBuffer(struct gpu_buffer * slot)
+@@ -918,12 +1112,12 @@ HakiosGPUUserClient::freeBuffer(struct gpu_buffer * slot)
  			if (said++ < 8) {
  				IOLog("HakiosGPU: the GPU is not done with what it was given: a buffer of %llu bytes stays its own\n", b->size);
  			}
@@ -327,7 +335,7 @@ index 8f4aeb1..0f84ec7 100644
  			} else {
  				if (b->memory != NULL) b->memory->retain();    /* (the 3D core may still reach them: the pages, and the addresses, stay its own) */
  			}
-@@ -946,17 +1136,19 @@ HakiosGPUUserClient::reap(void)
+@@ -946,17 +1140,19 @@ HakiosGPUUserClient::reap(void)
  {
  	for (uint32_t i = 0; i < fLeftCount;) {
  		struct gpu_left * left = &fLeft[i];
@@ -352,7 +360,7 @@ index 8f4aeb1..0f84ec7 100644
  			} else {
  				if (left->memory != NULL) left->memory->retain(); /* (the 3D core may still reach them: the pages, and the addresses, stay its own) */
  			}
-@@ -1017,6 +1209,9 @@ HakiosGPUUserClient::clientClose(void)
+@@ -1017,6 +1213,9 @@ HakiosGPUUserClient::clientClose(void)
  		if (hakios_gpu_ready() && fLastFence != 0) {
  			gpuWait(fLastFence, 1000);
  		}
@@ -362,7 +370,7 @@ index 8f4aeb1..0f84ec7 100644
  		giveBack();
  		if (fLeftCount != 0) {
  			IOLog("HakiosGPU: the GPU is not done with %u buffers of a program that is gone: they stay its own\n", fLeftCount);
-@@ -1101,7 +1296,7 @@ HakiosGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint6
+@@ -1101,7 +1300,7 @@ HakiosGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint6
  			break;
  		}
  	}
@@ -371,7 +379,7 @@ index 8f4aeb1..0f84ec7 100644
  		if (gpuRefusalSaid()) {
  			IOLog("HakiosGPU: no %s left for a buffer of %llu bytes\n", b ? "addresses" : "handles", size);
  		}
-@@ -1128,12 +1323,22 @@ HakiosGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint6
+@@ -1128,12 +1327,22 @@ HakiosGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint6
  			phys = memory->getPhysicalSegment(from + offset, &got, kIOMemoryMapperNone);
  		}
  
@@ -398,7 +406,7 @@ index 8f4aeb1..0f84ec7 100644
  		IOLog("HakiosGPU: a buffer of %llu bytes cannot be entered into the GPU's address space\n", size);
  		return NULL;
  	}
-@@ -1143,10 +1348,12 @@ HakiosGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint6
+@@ -1143,10 +1352,12 @@ HakiosGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint6
  	b->pushed = 0;
  	b->seen = false;
  	b->fence = 0;
@@ -411,7 +419,7 @@ index 8f4aeb1..0f84ec7 100644
  	b->client = false;
  	fBufferCount++;
  	fBufferBytes += size;
-@@ -1160,9 +1367,9 @@ HakiosGPUUserClient::dropKept(struct gpu_kept * k)
+@@ -1160,9 +1371,9 @@ HakiosGPUUserClient::dropKept(struct gpu_kept * k)
  	if (k->memory == NULL) {
  		return;
  	}
@@ -424,7 +432,7 @@ index 8f4aeb1..0f84ec7 100644
  		} else {
  			k->memory->retain();    /* (the 3D core may still reach them: the pages, and the addresses, stay its own) */
  		}
-@@ -1176,7 +1383,7 @@ HakiosGPUUserClient::dropKept(struct gpu_kept * k)
+@@ -1176,7 +1387,7 @@ HakiosGPUUserClient::dropKept(struct gpu_kept * k)
  bool
  HakiosGPUUserClient::keep(IOMemoryDescriptor * memory, uint8_t * kernel, uint64_t address, uint64_t size, uint32_t flags)
  {
@@ -433,7 +441,7 @@ index 8f4aeb1..0f84ec7 100644
  		return false;                   /* the program's own pages: never another's */
  	}
  	if (fClosed) {
-@@ -1293,7 +1500,7 @@ HakiosGPUUserClient::gemNew(struct msm_gem_new * request)
+@@ -1293,7 +1504,7 @@ HakiosGPUUserClient::gemNew(struct msm_gem_new * request)
  		IOMemoryMap * passing = memory->map(kIOMapAnywhere | kIOMapDefaultCache);
  		if (passing != NULL) {
  			bzero((void *) passing->getVirtualAddress(), (size_t) size);
@@ -442,7 +450,7 @@ index 8f4aeb1..0f84ec7 100644
  			passing->release();
  		}
  	}
-@@ -1439,7 +1646,7 @@ HakiosGPUUserClient::surfaceBuffer(struct hakios_surface * request)
+@@ -1439,7 +1650,7 @@ HakiosGPUUserClient::surfaceBuffer(struct hakios_surface * request)
  	if (b != NULL) {
  		memory->release();
  		MiniIOSurfaceDrop(s);
@@ -451,7 +459,7 @@ index 8f4aeb1..0f84ec7 100644
  		b->memory = memory;
  		b->kernel = s->kbase + PAGE_SIZE;
  		b->flushSize = size;
-@@ -2064,13 +2271,402 @@ HakiosGPUUserClient::clientMemoryForType(UInt32 type, IOOptionBits * options, IO
+@@ -2064,13 +2275,405 @@ HakiosGPUUserClient::clientMemoryForType(UInt32 type, IOOptionBits * options, IO
  		b->memory->retain();
  		b->seen = true;
  		*memory = b->memory;
@@ -687,6 +695,9 @@ index 8f4aeb1..0f84ec7 100644
 +		struct gpu_buffer * b = buffer(handles[i]);
 +		if (b != NULL) {
 +			b->panfrostFence = seq;
++			if (b->surface != NULL) {
++				b->surface->drawn = (uint32_t)seq;
++			}
 +		}
 +	}
 +	if (request->out_sync != 0) {
@@ -855,7 +866,7 @@ index 8f4aeb1..0f84ec7 100644
  IOReturn
  HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments * args,
      IOExternalMethodDispatch * dispatch, OSObject * target, void * reference)
-@@ -2092,6 +2688,18 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+@@ -2092,6 +2695,18 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
  		struct hakios_show show;
  		struct hakios_worked worked;
  		struct hakios_boot_progress progress;
@@ -874,7 +885,7 @@ index 8f4aeb1..0f84ec7 100644
  	} r;
  	size_t size = args->structureInputSize;
  	struct gpu_buffer * b;
-@@ -2106,7 +2714,7 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+@@ -2106,7 +2721,7 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
  		 * the client closed is refused under the lock, where a buffer would go into the table: newBuffer, gemNew) */
  		return kIOReturnNotOpen;
  	}
@@ -883,7 +894,7 @@ index 8f4aeb1..0f84ec7 100644
  		return kIOReturnNotReady;                       /* given back: the run is ending */
  	}
  	bzero(&r, sizeof(r));
-@@ -2239,6 +2847,54 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+@@ -2239,6 +2854,54 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
  	case kHakiosUserMemory:
  		ret = userBuffer(&r.user);
  		break;
