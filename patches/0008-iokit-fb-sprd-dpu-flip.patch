@@ -1,0 +1,157 @@
+diff --git a/iokit/Kernel/MiniIOMobileFramebuffer.cpp b/iokit/Kernel/MiniIOMobileFramebuffer.cpp
+index 0a76016..0924d36 100644
+--- a/iokit/Kernel/MiniIOMobileFramebuffer.cpp
++++ b/iokit/Kernel/MiniIOMobileFramebuffer.cpp
+@@ -584,6 +584,8 @@ public:
+ 	volatile uint32_t * fPipeRegs;
+ 	volatile uint32_t * fCtlRegs;
+ 	volatile uint32_t * fIntfRegs;
++	volatile uint32_t * fDpuRegs;
++	bool            fSprdDpu;
+ 	uint32_t        fPipePhys, fCtlPhys, fIntfPhys, fIntfIndex;
+ 	IOBufferMemoryDescriptor * fFlipMemory[FLIP_BUFFERS];
+ 	uint32_t        fFlipBit;
+@@ -1054,6 +1056,53 @@ IOMobileFramebuffer::flipStart(void)
+ 
+ 	fFront = 0;
+ 	fPending = FLIP_NONE;
++	fSprdDpu = false;
++	fDpuRegs = NULL;
++	if (gFlip && board != NULL && board->soc != NULL && strcmp(board->soc, "ums9230") == 0 && vinfo.v_physaddr != 0) {
++		frame = ((size_t) fPanelHeight * fRowBytes + 0xfffff) & ~(size_t) 0xfffff;
++		fDpuRegs = (volatile uint32_t *) mapPhysical(0x31000000ULL, 0x1000, kIOMapInhibitCache);
++		if (fDpuRegs != NULL) {
++			const uint32_t ver = fDpuRegs[0x00 / 4];
++			const uint32_t cfg0 = fDpuRegs[0x08 / 4];
++			const uint32_t sec = fDpuRegs[0x14 / 4];
++			const uint32_t mmu = fDpuRegs[0x804 / 4];
++			const uint32_t l0addr = fDpuRegs[0x30 / 4];
++			if (ver == 0x500u && (cfg0 & 1u) == 0 && sec == 0 && (mmu & 1u) == 0 && l0addr == (uint32_t) vinfo.v_physaddr) {
++				static const uint64_t sprdBufs[2] = { 0xC0000000ULL, 0xC1000000ULL };
++				fFlipPhys[0] = vinfo.v_physaddr;
++				fFlipVirt[0] = fBase;
++				count = 1;
++				for (unsigned i = 1; i < FLIP_BUFFERS; i++) {
++					uint8_t * v = (uint8_t *) mapPhysical(sprdBufs[i - 1], frame, kIOMapWriteCombineCache);
++					if (v == NULL) { break; }
++					fFlipPhys[i] = sprdBufs[i - 1];
++					fFlipVirt[i] = v;
++					for (uint32_t y = 0; y < fPanelHeight; y++) {
++						const volatile uint64_t * from = (const volatile uint64_t *) (fBase + (size_t) y * fRowBytes);
++						volatile uint64_t * to = (volatile uint64_t *) (v + (size_t) y * fRowBytes);
++						for (uint32_t x = 0; x < fPanelWidth / 2; x++) { to[x] = from[x]; }
++					}
++					count++;
++				}
++				if (count >= 2) {
++					__builtin_arm_dsb(0xf);
++					fDpuRegs[0x1E4 / 4] = 0x14u;
++					fFlipBytes = frame;
++					fFlipCount = count;
++					fSprdDpu = true;
++					fScanoutOK = false;
++					IOLog("MiniIOMobileFramebuffer: flipping (sprd dpu_r5p0): %u frames of %zu KB at %#llx %#llx %#llx\n",
++					    count, frame >> 10, (unsigned long long) fFlipPhys[0], (unsigned long long) fFlipPhys[1],
++					    (unsigned long long) (count > 2 ? fFlipPhys[2] : 0));
++					return;
++				}
++			} else {
++				IOLog("MiniIOMobileFramebuffer: sprd dpu_r5p0 check failed (ver=%#x cfg0=%#x sec=%#x mmu=%#x l0=%#x)\n",
++				    ver, cfg0, sec, mmu, l0addr);
++			}
++		}
++		return;
++	}
+ 	if (!gFlip || board == NULL || board->display.scanout_pipe == 0 || board->display.ctl0 == 0 || board->display.flip_region == 0 ||
+ 	    vinfo.v_physaddr == 0) {
+ 		return;
+@@ -1254,14 +1303,20 @@ IOMobileFramebuffer::pollFlipSettle(void)
+ {
+ 	MiniIOSurface * drop = NULL;
+ 
+-	if (fFlipQuiescing || fFlipLock == NULL || !fGraphics || fFlipCount == 0 || fCtlRegs == NULL) {
++	if (fFlipQuiescing || fFlipLock == NULL || !fGraphics || fFlipCount == 0 || (!fSprdDpu && fCtlRegs == NULL) || (fSprdDpu && fDpuRegs == NULL)) {
+ 		return false;
+ 	}
+ 	IOLockLock(fFlipLock);
+ 	if (fPending != FLIP_NONE || fPendingSurface != NULL) {
+-		hakios_mmio_watch("ctl0 CTL_FLUSH (pollFlipSettle)", fCtlPhys + CTL_FLUSH);
+-		const bool taken = (fCtlRegs[CTL_FLUSH / 4] & (1u << fFlipBit)) == 0;
+-		hakios_mmio_watch(NULL, 0);
++		bool taken;
++		if (fSprdDpu) {
++			taken = (fDpuRegs[0x1EC / 4] & 0x10u) != 0;
++			if (taken) { fDpuRegs[0x1E4 / 4] = 0x10u; }
++		} else {
++			hakios_mmio_watch("ctl0 CTL_FLUSH (pollFlipSettle)", fCtlPhys + CTL_FLUSH);
++			taken = (fCtlRegs[CTL_FLUSH / 4] & (1u << fFlipBit)) == 0;
++			hakios_mmio_watch(NULL, 0);
++		}
+ 		if (taken) {
+ 			if (fFrontSurface != NULL) {
+ 				OSDecrementAtomic((volatile SInt32 *) &fFrontSurface->shownReading);
+@@ -1297,9 +1352,14 @@ IOMobileFramebuffer::flipSettle(void)
+ 		bool taken = false;
+ 
+ 		for (uint32_t waited = 0; waited < 250 && !taken; waited++) {          /* (25 ms: three refreshes) */
+-			hakios_mmio_watch("ctl0 CTL_FLUSH (flipSettle)", fCtlPhys + CTL_FLUSH);
+-			taken = (fCtlRegs[CTL_FLUSH / 4] & (1u << fFlipBit)) == 0;
+-			hakios_mmio_watch(NULL, 0);
++			if (fSprdDpu) {
++				taken = (fDpuRegs[0x1EC / 4] & 0x10u) != 0;
++				if (taken) { fDpuRegs[0x1E4 / 4] = 0x10u; }
++			} else {
++				hakios_mmio_watch("ctl0 CTL_FLUSH (flipSettle)", fCtlPhys + CTL_FLUSH);
++				taken = (fCtlRegs[CTL_FLUSH / 4] & (1u << fFlipBit)) == 0;
++				hakios_mmio_watch(NULL, 0);
++			}
+ 			if (!taken) {
+ 				delay_for_interval(100, NSEC_PER_USEC);
+ 			}
+@@ -1328,6 +1388,26 @@ IOMobileFramebuffer::flipSettle(void)
+ 	}
+ 	/* the interface starved since the last look (its underrun): counted, and in the first frames after the first flips the
+ 	 * sign that the controller cannot fetch this kernel's memory -- flipping undone */
++	if (fSprdDpu) {
++		const uint32_t raw = fDpuRegs[0x1EC / 4];
++		if ((raw & 0x4u) != 0) {
++			fDpuRegs[0x1E4 / 4] = 0x4u;
++			fStatUnderruns++;
++			if (fFlipChecks < 30) {
++				IOLog("MiniIOMobileFramebuffer: sprd dpu_r5p0 ERR (raw=%#x) after %u flips: rolling back to 0x9e000000\n", raw, fFlipChecks);
++				fDpuRegs[0x30 / 4] = (uint32_t) fFlipPhys[0];
++				__builtin_arm_dsb(0xf);
++				fDpuRegs[0x04 / 4] = fDpuRegs[0x04 / 4] | 0x4u;
++				__builtin_arm_dsb(0xf);
++				fBase = fFlipVirt[0];
++				fFlipCount = 0;
++				loader_screen_shown(0);
++				return;
++			}
++		}
++		fFlipChecks++;
++		return;
++	}
+ 	hakios_mmio_watch("intf INTR_STATUS (flipSettle)", fIntfPhys + INTF_INTR_STATUS);
+ 	const uint32_t intr = fIntfRegs != NULL ? fIntfRegs[INTF_INTR_STATUS / 4] : 0;
+ 	hakios_mmio_watch(NULL, 0);
+@@ -1385,8 +1465,17 @@ flushAddress(volatile uint32_t * pipe, volatile uint32_t * ctl, uint32_t pipePhy
+ void
+ IOMobileFramebuffer::flipShow(unsigned buffer)
+ {
+-	pipeUnscaled();
+-	flushAddress(fPipeRegs, fCtlRegs, fPipePhys, fCtlPhys, fFlipPhys[buffer], fFlipBit, fIntfIndex);
++	if (fSprdDpu) {
++		__builtin_arm_dsb(0xf);
++		fDpuRegs[0x1E4 / 4] = 0x10u;
++		fDpuRegs[0x30 / 4] = (uint32_t) fFlipPhys[buffer];
++		__builtin_arm_dsb(0xf);
++		fDpuRegs[0x04 / 4] = fDpuRegs[0x04 / 4] | 0x4u;
++		__builtin_arm_dsb(0xf);
++	} else {
++		pipeUnscaled();
++		flushAddress(fPipeRegs, fCtlRegs, fPipePhys, fCtlPhys, fFlipPhys[buffer], fFlipBit, fIntfIndex);
++	}
+ 	if (!fFlipQuiescing && fFlipLock != NULL) {
+ 		IOLockLock(fFlipLock);
+ 	}
