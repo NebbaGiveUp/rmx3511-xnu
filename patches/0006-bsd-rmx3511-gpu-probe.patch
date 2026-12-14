@@ -70,7 +70,7 @@ diff --git a/bsd/dev/board/rmx3511_gpu.c b/bsd/dev/board/rmx3511_gpu.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/board/rmx3511_gpu.c
-@@ -0,0 +1,1318 @@
+@@ -0,0 +1,1357 @@
 +/*
 + * Realme C35 (RMX3511 / Unisoc T616 ums9230) ARM Mali-G57 MP1 (Valhall JM)
 + * kernel driver (Stages A, B, and C):
@@ -407,14 +407,14 @@ new file mode 100644
 +	wr(v_pmu + PMU_PD_GPU_TOP_CFG_0, cfg0 & ~PMU_PD_GPU_TOP_FORCE_SHUTDOWN);
 +	spin_us(100U);
 +
-+	for (uint32_t i = 0; i < 2000U; i++) {
++	for (uint32_t i = 0; i < 20000U; i++) {
 +		pwr = rd(v_pmu + PMU_PWR_STATUS_DBG_4);
 +		top_st = (pwr >> PMU_PD_GPU_TOP_STATE_SHIFT) & PMU_PD_STATE_MASK;
 +		c0_st = (pwr >> PMU_PD_GPU_C0_STATE_SHIFT) & PMU_PD_STATE_MASK;
 +		if (top_st == PMU_PD_STATE_ACTIVE) {
 +			break;
 +		}
-+		spin_us(10U);
++		spin_us(1U);
 +		waited += 10U;
 +	}
 +
@@ -589,8 +589,8 @@ new file mode 100644
 +	const char *status = (rst_ok && pwr_ok) ? "ok" : "incomplete";
 +
 +	(void)snprintf(rmx_gpu_cache[0], sizeof(rmx_gpu_cache[0]),
-+	    "rmx3511-gpu: cached probe=%s rst=%u GPU_ID=0x%08x pmu=0x%08x dvfs=0x%08x L2=%x TILER=%x SHADER=%x\n",
-+	    status, (unsigned)rst_ok, gpu_id, pwr_dbg4, dvfs_dbg, l2_ready, tiler_ready, shader_ready);
++	    "rmx3511-gpu: cached probe=%s rst=%u GPU_ID=0x%08x pmu=0x%08x dvfs=0x%08x idx=%x map=%x/%x/%x/%x/%x L2=%x TILER=%x SHADER=%x\n",
++	    status, (unsigned)rst_ok, gpu_id, pwr_dbg4, dvfs_dbg, rd(v_gpu_dvfs + GPU_DVFS_INDEX_CFG), rd(v_gpu_dvfs + 0x48U), rd(v_gpu_dvfs + 0x4CU), rd(v_gpu_dvfs + 0x50U), rd(v_gpu_dvfs + 0x54U), rd(v_gpu_dvfs + 0x58U), l2_ready, tiler_ready, shader_ready);
 +	(void)snprintf(rmx_gpu_cache[1], sizeof(rmx_gpu_cache[1]),
 +	    "rmx3511-gpu: cached L2=0x%08x MMU=0x%08x AS=0x%x JS=0x%x TLS=0x%llx AFBC=0x%llx STK=0x%llx\n",
 +	    (uint32_t)mali_params[8], (uint32_t)mali_params[12], (uint32_t)mali_params[6],
@@ -984,10 +984,15 @@ new file mode 100644
 +					isr_slot_err[s] = rd(v_mali + MALI_JS_REG(s, MALI_JS_STATUS));
 +					__atomic_store_n(&mali_needs_reset, true, __ATOMIC_SEQ_CST);
 +				}
-+				__atomic_store_n(&slot_pending_fence[s], 0ULL, __ATOMIC_SEQ_CST);
 +			}
 +		}
 +		wr(v_mali + MALI_JOB_IRQ_CLEAR, job_st);
++		(void)rd(v_mali + MALI_JOB_IRQ_RAWSTAT);
++		for (uint32_t s = 0; s < 2U; s++) {
++			if ((job_st & (BIT32(s) | BIT32(s + 16U))) != 0) {
++				__atomic_store_n(&slot_pending_fence[s], 0ULL, __ATOMIC_SEQ_CST);
++			}
++		}
 +	}
 +	if ((gpu_st | mmu_st | job_st) != 0) {
 +		__atomic_fetch_add(&isr_irq_count, 1U, __ATOMIC_SEQ_CST);
@@ -1031,7 +1036,7 @@ new file mode 100644
 +mali_recover_hw(const char *why)
 +{
 +	(void)snprintf(rmx_gpu_cache[5], sizeof(rmx_gpu_cache[5]),
-+	    "rmx3511-gpu: recover(%s) js0=0x%x(0x%08x%08x) js1=0x%x(0x%08x%08x) isr=0x%x/%x/%x as0=0x%x(0x%08x%08x)\n",
++	    "rmx3511-gpu: recover(%s) js0=0x%x(0x%08x%08x) js1=0x%x(0x%08x%08x) isr=0x%x/%x/%x raw=0x%x/0x%x as0=0x%x(0x%08x%08x)\n",
 +	    why,
 +	    rd(v_mali + MALI_JS_REG(0, MALI_JS_STATUS)),
 +	    rd(v_mali + MALI_JS_REG(0, MALI_JS_HEAD_HI)),
@@ -1040,6 +1045,7 @@ new file mode 100644
 +	    rd(v_mali + MALI_JS_REG(1, MALI_JS_HEAD_HI)),
 +	    rd(v_mali + MALI_JS_REG(1, MALI_JS_HEAD_LO)),
 +	    isr_slot_err[0], isr_slot_err[1], isr_mmu_fault_st,
++	    rd(v_mali + MALI_JOB_IRQ_RAWSTAT), rd(v_mali + MALI_JOB_IRQ_MASK),
 +	    rd(v_mali + MALI_AS0_FAULTSTATUS),
 +	    rd(v_mali + MALI_AS0_FAULTADDR_HI),
 +	    rd(v_mali + MALI_AS0_FAULTADDR_LO));
@@ -1187,8 +1193,24 @@ new file mode 100644
 +	return seq;
 +}
 +
-+bool
-+hakios_mali_wait_fence(uint64_t fence, uint64_t timeout_ms)
++static uint64_t mali_l2_flushed_fence = 0ULL;
++
++static void
++mali_flush_l2_for_fence(uint64_t fence)
++{
++	if (fence <= __atomic_load_n(&mali_l2_flushed_fence, __ATOMIC_SEQ_CST)) {
++		return;
++	}
++	hakios_mali_caches_clean_inv();
++	uint64_t prev = __atomic_load_n(&mali_l2_flushed_fence, __ATOMIC_SEQ_CST);
++	while (fence > prev &&
++	    !__atomic_compare_exchange_n(&mali_l2_flushed_fence, &prev, fence,
++	    false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
++	}
++}
++
++static bool
++mali_wait_fence_internal(uint64_t fence, uint64_t timeout_ms, bool flush_l2)
 +{
 +	uint64_t at, deadline;
 +
@@ -1199,10 +1221,13 @@ new file mode 100644
 +		return true;
 +	}
 +	if (timeout_ms == 0ULL) {
-+		if (!hakios_mali_done64(fence)) {
++		if (!hakios_mali_done64(fence) || __atomic_load_n(&mali_needs_reset, __ATOMIC_SEQ_CST)) {
 +			return false;
 +		}
-+		return !__atomic_load_n(&mali_needs_reset, __ATOMIC_SEQ_CST);
++		if (flush_l2) {
++			mali_flush_l2_for_fence(fence);
++		}
++		return true;
 +	}
 +
 +	nanoseconds_to_absolutetime(timeout_ms * 1000000ULL, &at);
@@ -1231,8 +1256,22 @@ new file mode 100644
 +		(void)mali_recover_hw("job/mmu fault");
 +		return false;
 +	}
-+	hakios_mali_caches_clean_inv();
++	if (flush_l2) {
++		mali_flush_l2_for_fence(fence);
++	}
 +	return true;
++}
++
++bool
++hakios_mali_wait_fence(uint64_t fence, uint64_t timeout_ms)
++{
++	return mali_wait_fence_internal(fence, timeout_ms, true);
++}
++
++bool
++hakios_mali_wait_fence_gpu(uint64_t fence, uint64_t timeout_ms)
++{
++	return mali_wait_fence_internal(fence, timeout_ms, false);
 +}
 +
 +void
