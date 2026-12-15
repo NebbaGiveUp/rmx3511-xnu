@@ -1,45 +1,39 @@
 diff --git a/bsd/conf/files b/bsd/conf/files
+index ccf3248..576e040 100644
 --- a/bsd/conf/files
 +++ b/bsd/conf/files
-@@ -125,6 +125,7 @@
+@@ -124,6 +124,8 @@ bsd/dev/board/fts.c	standard
+ bsd/dev/board/ft5x06.c	standard
  bsd/dev/board/cputop.c	standard
  bsd/dev/board/buttons.c	standard
- bsd/dev/board/rmx3511_input.c	standard
++bsd/dev/board/rmx3511_input.c	standard
 +bsd/dev/board/rmx3511_gpu.c	standard
  bsd/dev/board/rtc.c	standard
  bsd/dev/board/battery.c	standard
  bsd/dev/board/ufs.c	standard
 diff --git a/bsd/dev/board/drivers.c b/bsd/dev/board/drivers.c
+index 742dbe4..80a710d 100644
 --- a/bsd/dev/board/drivers.c
 +++ b/bsd/dev/board/drivers.c
-@@ -98,6 +98,7 @@
+@@ -97,6 +97,8 @@ hakios_drivers_init(void)
+ 	if (CONFIG_QCOM_BUTTONS) {
  		hakios_buttons_init();  /* boot-arg buttons=1: the power and volume keys */
  	}
- 	hakios_rmx3511_input_init();
++	hakios_rmx3511_input_init();
 +	hakios_rmx3511_gpu_init();
  	if (CONFIG_QCOM_RTC) {
  		hakios_rtc_init();  /* the PMIC's clock, read once for process 1: hw.rtc_seconds (rtc=0: not read) */
  	}
-diff --git a/bsd/dev/board/rmx3511_input.c b/bsd/dev/board/rmx3511_input.c
---- a/bsd/dev/board/rmx3511_input.c
-+++ b/bsd/dev/board/rmx3511_input.c
-@@ -396,6 +396,9 @@
- 		if (b->streak >= 2 && b->candidate != b->reported) {
- 			b->reported = b->candidate;
- 			say("rmx3511-btn: %s %s\n", b->name, b->reported ? "down" : "up");
-+			if (b->reported && b->name[0] == 'p') {
-+				hakios_rmx3511_gpu_dump_cached();
-+			}
- 			hakios_touch_post(b->reported ? HAKIOS_BUTTON_DOWN : HAKIOS_BUTTON_UP,
- 			    b->code, 0, 0);
- 		}
 diff --git a/bsd/sys/board/input.h b/bsd/sys/board/input.h
+index 3243bcb..35a4133 100644
 --- a/bsd/sys/board/input.h
 +++ b/bsd/sys/board/input.h
-@@ -73,6 +73,29 @@
+@@ -71,6 +71,31 @@ void hakios_ft5x06_quiesce(void);       /* its polling stopped, the chip powered
+ void hakios_goodix_init(void);         /* boot-arg touchscreen=1: the phone's Goodix or FocalTech touch screen */
+ void hakios_goodix_quiesce(void);      /* its polling stopped, the chip powered down: at the run's end and on a panic's way out */
  void hakios_buttons_init(void);        /* boot-arg buttons=1: the phone's power and volume keys */
- void hakios_rmx3511_input_init(void);  /* RMX3511: buttons + NT36672C SPI3 touch */
- void hakios_rmx3511_input_quiesce(void);
++void hakios_rmx3511_input_init(void);  /* RMX3511: buttons + NT36672C SPI3 touch */
++void hakios_rmx3511_input_quiesce(void);
 +void hakios_rmx3511_gpu_init(void);    /* RMX3511: Mali-G57 MP1 bring-up */
 +void hakios_rmx3511_gpu_dump_cached(void);
 +
@@ -68,9 +62,10 @@ diff --git a/bsd/sys/board/input.h b/bsd/sys/board/input.h
  bool hakios_ufs_dev(dev_t dev);           /* one of the storage's devices */
 diff --git a/bsd/dev/board/rmx3511_gpu.c b/bsd/dev/board/rmx3511_gpu.c
 new file mode 100644
+index 0000000..fc349de
 --- /dev/null
 +++ b/bsd/dev/board/rmx3511_gpu.c
-@@ -0,0 +1,1357 @@
+@@ -0,0 +1,1594 @@
 +/*
 + * Realme C35 (RMX3511 / Unisoc T616 ums9230) ARM Mali-G57 MP1 (Valhall JM)
 + * kernel driver (Stages A, B, and C):
@@ -161,7 +156,21 @@ new file mode 100644
 +#define GPU_DVFS_CGM_CFG_DBG            0x0034U
 +#define GPU_DVFS_STATE_DBG              0x0038U
 +#define GPU_DVFS_CORE_INDEX0_MAP        0x0048U
++#define AON_APB_EB1                     0x0004U
++#define AON_APB_EB1_SET                 0x1004U
++#define AON_APB_DVFS_TOP_EB             BIT32(7)
++#define PMU_GPLL_GATE_CFG               0x0A20U
++#define TOPDVFS_PA                      0x64014000ULL
++#define TOPDVFS_SIZE                    0x4000U
++#define ANLG_G3_PA                      0x64580000ULL
++#define ANLG_GC_PA                      0x645A0000ULL
++#define CPUDVFS_PA                      0x64018000ULL
++#define CPUDVFS_SIZE                    0x1000U
++#define GPU_DVFS_CLK_GATE_CTRL          0x0028U
++#define GPU_DVFS_VOLT_DBG               0x002CU
 +#define GPU_DVFS_INDEX_CFG              0x008CU
++#define GPU_DVFS_INDEX_IDLE_CFG         0x0090U
++#define GPU_DVFS_IDLE_DISABLE_CFG       0x00D0U
 +#define GPU_DVFS_INDEX_MASK             0x7U
 +#define GPU_DVFS_FREQ_UPD_STATE         0x0098U
 +#define GPU_DVFS_FREQ_UPD_TYPE_CFG      0x00A4U
@@ -317,7 +326,7 @@ new file mode 100644
 +static LCK_MTX_DECLARE(mali_slot_lock1, &mali_lck_grp);
 +static LCK_MTX_DECLARE(mali_cache_lock, &mali_lck_grp);
 +
-+static char rmx_gpu_cache[6][320];
++static char rmx_gpu_cache[8][320];
 +static volatile uint32_t mali_sub_cnt[2];
 +static volatile uint32_t mali_done_cnt[2];
 +static volatile uint32_t mali_fail_cnt[2];
@@ -325,7 +334,7 @@ new file mode 100644
 +void
 +hakios_rmx3511_gpu_dump_cached(void)
 +{
-+	for (uint32_t i = 0; i < 6U; i++) {
++	for (uint32_t i = 0; i < 8U; i++) {
 +		if (rmx_gpu_cache[i][0] != '\0') {
 +			say("%s", rmx_gpu_cache[i]);
 +		}
@@ -429,6 +438,100 @@ new file mode 100644
 +	return true;
 +}
 +
++static vm_offset_t v_gpu_adi, v_gpu_adi_slave;
++
++static uint16_t g_vgpu_before, g_vgpu_after;
++
++
++
++static int
++
++gpu_adi_wait_empty(void)
++
++{
++
++	for (uint32_t i = 0; i < 50000U; i++) {
++
++		if (rd(v_gpu_adi + 0x30U) & BIT32(10)) {
++
++			return 0;
++
++		}
++
++		spin_us(1U);
++
++	}
++
++	return -1;
++
++}
++
++
++
++static int
++
++gpu_adi_read16(uint32_t reg_off, uint16_t *out)
++
++{
++
++	uint32_t paddr = (uint32_t)(0x64220000ULL + reg_off);
++
++	uint32_t expect_tag = (paddr & 0x1ffffU) >> 2;
++
++	if (!v_gpu_adi || !v_gpu_adi_slave) { return -3; }
++
++	if (gpu_adi_wait_empty() != 0) { return -1; }
++
++	wr(v_gpu_adi + 0x28U, paddr);
++
++	for (uint32_t i = 0; i < 50000U; i++) {
++
++		uint32_t val = rd(v_gpu_adi + 0x2CU);
++
++		if (!(val & BIT32(31)) && (((val >> 16) & 0x7fffU) == expect_tag)) {
++
++			*out = (uint16_t)(val & 0xffffU);
++
++			return 0;
++
++		}
++
++		spin_us(1U);
++
++	}
++
++	return -2;
++
++}
++
++
++
++static int
++
++gpu_adi_write16(uint32_t reg_off, uint16_t val)
++
++{
++
++	if (!v_gpu_adi || !v_gpu_adi_slave) { return -3; }
++
++	for (uint32_t i = 0; i < 50000U; i++) {
++
++		if (!(rd(v_gpu_adi + 0x30U) & BIT32(11))) {
++
++			wr(v_gpu_adi_slave + reg_off, (uint32_t)val);
++
++			return gpu_adi_wait_empty();
++
++		}
++
++		spin_us(1U);
++
++	}
++
++	return -1;
++
++}
++
 +static void
 +rmx_gpu_clock_on(void)
 +{
@@ -452,7 +555,79 @@ new file mode 100644
 +	wr(v_gpu_dvfs + GPU_DVFS_FREQ_UPD_TYPE_CFG,
 +	    (dvfs_upd & ~(GPU_DVFS_UPD_HDSK_EN | GPU_DVFS_UPD_DELAY_EN)) |
 +	    GPU_DVFS_UPD_HDSK_EN);
-+	wr(v_gpu_dvfs + GPU_DVFS_INDEX_CFG, dvfs_idx & ~GPU_DVFS_INDEX_MASK);
++	if (!v_gpu_adi) { v_gpu_adi = ml_io_map((vm_offset_t)0x64200000ULL, 0x1000U); }
++
++	if (!v_gpu_adi_slave) { v_gpu_adi_slave = ml_io_map((vm_offset_t)0x64220000ULL, 0x2000U); }
++
++	int32_t target_opp = 2;
++
++	(void)PE_parse_boot_argn("mali_opp", &target_opp, sizeof(target_opp));
++
++	if (target_opp < 0) { target_opp = 0; }
++
++	if (target_opp > 4) { target_opp = 4; }
++
++	uint32_t opp_u = (uint32_t)target_opp & GPU_DVFS_INDEX_MASK;
++
++	uint16_t target_vsel = (opp_u >= 3U) ? 0x104U : ((opp_u >= 1U) ? 0x0F0U : 0x0E0U);
++
++	g_vgpu_before = 0; g_vgpu_after = 0;
++
++	if (gpu_adi_read16(0x1854U, &g_vgpu_before) == 0) {
++
++		g_vgpu_after = g_vgpu_before;
++
++		if ((g_vgpu_before & 0x1FFU) < target_vsel) {
++
++			(void)gpu_adi_write16(0x1BD0U, 0x6E7FU);
++
++			(void)gpu_adi_write16(0x1854U, (uint16_t)((g_vgpu_before & ~0x1FFU) | target_vsel));
++
++			(void)gpu_adi_write16(0x1BD0U, 0U);
++
++			spin_us(500U);
++
++			(void)gpu_adi_read16(0x1854U, &g_vgpu_after);
++
++		}
++
++	}
++
++	wr(v_aon + AON_APB_EB1_SET, AON_APB_DVFS_TOP_EB);
++
++	wr(v_aon + 0x013CU, rd(v_aon + 0x013CU) | BIT32(2));
++
++	spin_us(50U);
++
++	if ((g_vgpu_after & 0x1FFU) >= target_vsel) {
++
++		uint32_t map_off = GPU_DVFS_CORE_INDEX0_MAP + opp_u * 4U;
++
++		wr(v_gpu_dvfs + map_off, rd(v_gpu_dvfs + map_off) & ~0x1C000U);
++
++		wr(v_gpu_dvfs + GPU_DVFS_IDLE_DISABLE_CFG, 1U);
++
++		wr(v_gpu_dvfs + GPU_DVFS_INDEX_IDLE_CFG, opp_u);
++
++		wr(v_gpu_dvfs + GPU_DVFS_INDEX_CFG, (dvfs_idx & ~GPU_DVFS_INDEX_MASK) | opp_u);
++
++		{
++
++			vm_offset_t v_td = ml_io_map((vm_offset_t)TOPDVFS_PA, TOPDVFS_SIZE);
++
++			if (v_td) {
++
++				wr(v_td + 0x18U, rd(v_td + 0x18U) & ~((0x7U << 1) | BIT32(20)));
++
++				wr(v_td + 0x150U, rd(v_td + 0x150U) & ~BIT32(1));
++
++			}
++
++		}
++
++	}
++
++	spin_us(1000U);
 +
 +	wr(v_gpu_apb + GPU_APB_NIC400_QOS,
 +	    (qos & ~0x1FFFFU) | GPU_APB_QOS_SEL);
@@ -1396,6 +1571,47 @@ new file mode 100644
 +	return true;
 +}
 +
++
++static void
++rmx_dpu_probe_readonly(void)
++{
++    __typeof__(v_mali) v_dpu = 0;
++    if (!map_block(&v_dpu, 0x31000000ULL, 0x1000U, "dpu")) {
++        (void)snprintf(rmx_gpu_cache[6], sizeof(rmx_gpu_cache[6]), "rmx3511-dpu: map_block 0x31000000 failed\n");
++        return;
++    }
++    (void)snprintf(rmx_gpu_cache[6], sizeof(rmx_gpu_cache[6]),
++        "rmx3511-dpu: ver=0x%08x ctrl=0x%08x cfg0=0x%08x cfg1=0x%08x sec=0x%08x panel=0x%08x blend=0x%08x sts0=0x%08x dpi=0x%08x ht=0x%08x vt=0x%08x mmu=0x%08x ie=0x%08x raw=0x%08x\n",
++        rd(v_dpu + 0x00U), rd(v_dpu + 0x04U), rd(v_dpu + 0x08U), rd(v_dpu + 0x0CU),
++        rd(v_dpu + 0x14U), rd(v_dpu + 0x20U), rd(v_dpu + 0x24U), rd(v_dpu + 0x360U),
++        rd(v_dpu + 0x1F0U), rd(v_dpu + 0x1F4U), rd(v_dpu + 0x1F8U), rd(v_dpu + 0x804U),
++        rd(v_dpu + 0x1E0U), rd(v_dpu + 0x1ECU));
++    int r = snprintf(rmx_gpu_cache[7], sizeof(rmx_gpu_cache[7]), "rmx3511-dpu: layers");
++    size_t off = (r > 0 && (size_t)r < sizeof(rmx_gpu_cache[7])) ? (size_t)r : 0U;
++    for (uint32_t i = 0; i < 8U && off + 4U < sizeof(rmx_gpu_cache[7]); i++) {
++        uint32_t base = i * 0x30U;
++        uint32_t addr = rd(v_dpu + 0x30U + base);
++        uint32_t ctrl = rd(v_dpu + 0x40U + base);
++        if ((ctrl & 1U) != 0U || addr != 0U) {
++            uint32_t sz = rd(v_dpu + 0x44U + base);
++            uint32_t pitch = rd(v_dpu + 0x48U + base);
++            uint32_t pos = rd(v_dpu + 0x4CU + base);
++            int n = snprintf(rmx_gpu_cache[7] + off, sizeof(rmx_gpu_cache[7]) - off,
++                " L%u[a=0x%08x c=0x%08x s=0x%08x p=%u xy=0x%08x]", i, addr, ctrl, sz, pitch, pos);
++            if (n > 0) {
++                size_t rem = sizeof(rmx_gpu_cache[7]) - off;
++                off += ((size_t)n < rem) ? (size_t)n : (rem - 1U);
++            }
++        }
++    }
++    if (off + 2U > sizeof(rmx_gpu_cache[7])) {
++        off = sizeof(rmx_gpu_cache[7]) - 2U;
++    }
++    (void)snprintf(rmx_gpu_cache[7] + off, sizeof(rmx_gpu_cache[7]) - off, "\n");
++    say("%s", rmx_gpu_cache[6]);
++    say("%s", rmx_gpu_cache[7]);
++}
++
 +void
 +hakios_rmx3511_gpu_init(void)
 +{
@@ -1422,6 +1638,22 @@ new file mode 100644
 +		return;
 +	}
 +	rmx_gpu_clock_on();
++	(void)snprintf(rmx_gpu_cache[6], sizeof(rmx_gpu_cache[6]),
++	    "rmx3511-dvfs: hold=0x%x sw=0x%x byp=0x%x cgm=0x%x st=0x%x idx=0x%x upd_st=0x%x type=0x%x\n",
++	    rd(v_gpu_dvfs + GPU_DVFS_HOLD_CTRL), rd(v_gpu_dvfs + GPU_DVFS_SW_CTRL),
++	    rd(v_gpu_dvfs + GPU_DVFS_FREQ_UPD_BYP), rd(v_gpu_dvfs + GPU_DVFS_CGM_CFG_DBG),
++	    rd(v_gpu_dvfs + GPU_DVFS_STATE_DBG), rd(v_gpu_dvfs + GPU_DVFS_INDEX_CFG),
++	    rd(v_gpu_dvfs + GPU_DVFS_FREQ_UPD_STATE), rd(v_gpu_dvfs + GPU_DVFS_FREQ_UPD_TYPE_CFG));
++	{
++		vm_offset_t v_cpu = ml_io_map((vm_offset_t)CPUDVFS_PA, CPUDVFS_SIZE);
++		uint16_t vcpu = 0;
++		(void)gpu_adi_read16(0x1844U, &vcpu);
++		(void)snprintf(rmx_gpu_cache[7], sizeof(rmx_gpu_cache[7]),
++		    "rmx3511-clk: vgpu=0x%x->0x%x vcpu=0x%x vdbg=0x%x map2=0x%x lit2=0x%x big1=0x%x\n",
++		    g_vgpu_before, g_vgpu_after, vcpu, rd(v_gpu_dvfs + GPU_DVFS_VOLT_DBG),
++		    rd(v_gpu_dvfs + 0x50U), v_cpu ? rd(v_cpu + 0x68U) : 0U, v_cpu ? rd(v_cpu + 0xA4U) : 0U);
++	}
++	say("%s", rmx_gpu_cache[6]);
 +	if (rmx_mali_probe()) {
 +		if (rmx_gpu_stageb_init()) {
 +			HakiosGPUStart();

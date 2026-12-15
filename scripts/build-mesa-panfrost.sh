@@ -111,7 +111,8 @@ if [ "${CLEAN:-0}" = "1" ] || [ ! -f "$MESA_BUILD/build.ninja" ]; then
         -Dlibunwind=disabled \
         -Dexpat=disabled \
         -Dxmlconfig=disabled \
-        -Dbuildtype=minsize \
+        -Dbuildtype=release \
+        -Db_ndebug=true \
         -Dstrip=true
 fi
 
