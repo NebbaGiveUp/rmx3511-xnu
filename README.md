@@ -1,11 +1,13 @@
 # Realme C35 (RMX3511) Bare-Metal XNU Port
 
-## Hardware Profile (Stage 1)
+## Hardware Profile
 - **SoC:** Unisoc Tiger T616 (`ums9230`), 6x Cortex-A55 + 2x Cortex-A75 (ARMv8.2-A, plain `arm64`)
+- **GPU:** ARM Mali-G57 MC1 (`r0p1`, `GPU_ID = 0x90910010`), scaled to `614.4 MHz` @ `750 mV` via GPU DVFS + SC2730 ADI
+- **Display Controller:** Unisoc `sprd dpu_r5p0` (`0x31000000`), `1080x2408` 32-bit `ARGB8888`, hardware triple-buffered page-flipping
 - **Boot EL:** `EL2` (`CurrentEL = 0x2`)
 - **Arch Timer:** `26 MHz` (`CNTFRQ_EL0 = 0x018cba80`), Virtual PPI 11 / NS Phys PPI 14
 - **Page Granule:** Native 16 KB supported (`ID_AA64MMFR0 = 0x00101122`, 40-bit PA)
-- **GICv3:** `GICD = 0x10000000` (128 KiB), `GICR = 0x10040000` (1 MiB)
+- **GICv3:** `GICD = 0x10000000` (128 KiB), `GICR = 0x10040000` (1 MiB), Mali GPU SPI 92
 - **PSCI:** `0.2` via `smc`
 - **Framebuffer:** `0x9e000000` (`1080x2408`, 32-bit `ARGB8888`)
 - **Upper Contiguous RAM:** `0x100000000 - 0x179ffffff` (~1.9 GB clean window)
