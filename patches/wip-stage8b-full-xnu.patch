@@ -1,0 +1,5316 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index ccf3248..576e040 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -124,6 +124,8 @@ bsd/dev/board/fts.c	standard
+ bsd/dev/board/ft5x06.c	standard
+ bsd/dev/board/cputop.c	standard
+ bsd/dev/board/buttons.c	standard
++bsd/dev/board/rmx3511_input.c	standard
++bsd/dev/board/rmx3511_gpu.c	standard
+ bsd/dev/board/rtc.c	standard
+ bsd/dev/board/battery.c	standard
+ bsd/dev/board/ufs.c	standard
+diff --git a/bsd/dev/board/drivers.c b/bsd/dev/board/drivers.c
+index 742dbe4..80a710d 100644
+--- a/bsd/dev/board/drivers.c
++++ b/bsd/dev/board/drivers.c
+@@ -97,6 +97,8 @@ hakios_drivers_init(void)
+ 	if (CONFIG_QCOM_BUTTONS) {
+ 		hakios_buttons_init();  /* boot-arg buttons=1: the power and volume keys */
+ 	}
++	hakios_rmx3511_input_init();
++	hakios_rmx3511_gpu_init();
+ 	if (CONFIG_QCOM_RTC) {
+ 		hakios_rtc_init();  /* the PMIC's clock, read once for process 1: hw.rtc_seconds (rtc=0: not read) */
+ 	}
+diff --git a/bsd/dev/board/rmx3511_gpu.c b/bsd/dev/board/rmx3511_gpu.c
+new file mode 100644
+index 0000000..342ce3a
+--- /dev/null
++++ b/bsd/dev/board/rmx3511_gpu.c
+@@ -0,0 +1,1612 @@
++/*
++ * Realme C35 (RMX3511 / Unisoc T616 ums9230) ARM Mali-G57 MP1 (Valhall JM)
++ * kernel driver (Stages A, B, and C):
++ *   - Stage A: PMU PD_GPU_TOP wake, AON GPU_EB, GPU APB gates/QoS, DVFS index 0,
++ *              SOFT_RESET, feature readout, COHERENCY_NONE, L2/TILER/SHADER power.
++ *   - Stage B: Sparse 4-level AArch64 4 KB AS0 MMU, GICv3 SPI 60 (INTID 92) ISR,
++ *              boot-time JS1 NULL + WRITE_VALUE hardware self-test.
++ *   - Stage C: Dynamic AS0 4 KB PTE slab mapper, below-4 GB coalescing GPU VA
++ *              allocator [0x04000000..0xF0000000), GET_PARAM (41 Valhall params),
++ *              dual-slot JS0/JS1 fence64 submission + timeout/fault recovery.
++ *
++ * Strictly gated at runtime on /chosen/darwin-board == "rmx3511" (and optional
++ * boot-arg mali_probe=0) so all other boards remain untouched.
++ */
++
++#include <kern/clock.h>
++#include <kern/locks.h>
++#include <kern/sched_prim.h>
++#include <kern/thread.h>
++#include <libkern/libkern.h>
++#include <mach/mach_types.h>
++#include <machine/machine_routines.h>
++#include <pexpert/device_tree.h>
++#include <pexpert/pexpert.h>
++#include <sys/board/input.h>
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <vm/vm_kern.h>
++#include <vm/vm_kern_xnu.h>
++#include <vm/memory_types.h>
++
++#include "kernel.h"
++#include "log.h"
++
++extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge,
++    void (*handler)(void *context, uint32_t intid), void *context);
++extern void gic_v3_spi_detach(uint32_t intid);
++extern void gic_v3_spi_mask(uint32_t intid);
++extern void gic_v3_spi_unmask(uint32_t intid);
++extern void HakiosGPUStart(void);
++
++HAKIOS_DEFINE_SAY(ml_get_interrupts_enabled())
++
++#define HAKIOS_MMIO_SYNC
++#include "mmio.h"
++#include "time.h"
++
++#define BIT32(n)                        (1U << (n))
++
++/* PMU APB (0x64020000) */
++#define PMU_APB_PA                      0x64020000ULL
++#define PMU_APB_SIZE                    0x4000U
++#define PMU_PD_GPU_TOP_CFG_0            0x02C4U
++#define PMU_PD_GPU_TOP_FORCE_SHUTDOWN   BIT32(25)
++#define PMU_PWR_STATUS_DBG_4            0x0500U
++#define PMU_PD_GPU_TOP_STATE_SHIFT      16U
++#define PMU_PD_GPU_C0_STATE_SHIFT       24U
++#define PMU_PD_STATE_MASK               0x1FU
++#define PMU_PD_STATE_ACTIVE             0x00U
++#define PMU_PD_STATE_SHUTDOWN           0x07U
++#define PMU_SYS_SOFT_RST_0              0x0B98U
++#define PMU_GPU_TOP_SOFT_RST            BIT32(2)
++
++/* AON APB (0x64000000) */
++#define AON_APB_PA                      0x64000000ULL
++#define AON_APB_SIZE                    0x4000U
++#define AON_APB_EB0                     0x0000U
++#define AON_APB_EB0_SET                 0x1000U
++#define AON_APB_GPU_EB                  BIT32(11)
++
++/* GPU APB (0x23000000) */
++#define GPU_APB_PA                      0x23000000ULL
++#define GPU_APB_SIZE                    0x3000U
++#define GPU_APB_CORE_CLK                0x0004U
++#define GPU_APB_MEM_CLK                 0x0008U
++#define GPU_APB_SYS_CLK                 0x000CU
++#define GPU_APB_CLK_GATE_EN             BIT32(0)
++#define GPU_APB_NIC400_QOS              0x0010U
++#define GPU_APB_QOS_SEL                 BIT32(16)
++#define GPU_APB_PDC_CTRL_STACK0         0x002CU
++
++/* GPU DVFS APB (0x23014000) */
++#define GPU_DVFS_PA                     0x23014000ULL
++#define GPU_DVFS_SIZE                   0x3000U
++#define GPU_DVFS_HOLD_CTRL              0x0000U
++#define GPU_DVFS_SW_CTRL                0x0020U
++#define GPU_DVFS_FREQ_UPD_BYP           0x0024U
++#define GPU_DVFS_CGM_CFG_DBG            0x0034U
++#define GPU_DVFS_STATE_DBG              0x0038U
++#define GPU_DVFS_CORE_INDEX0_MAP        0x0048U
++#define AON_APB_EB1                     0x0004U
++#define AON_APB_EB1_SET                 0x1004U
++#define AON_APB_DVFS_TOP_EB             BIT32(7)
++#define PMU_GPLL_GATE_CFG               0x0A20U
++#define TOPDVFS_PA                      0x64014000ULL
++#define TOPDVFS_SIZE                    0x4000U
++#define ANLG_G3_PA                      0x64580000ULL
++#define ANLG_GC_PA                      0x645A0000ULL
++#define CPUDVFS_PA                      0x64018000ULL
++#define CPUDVFS_SIZE                    0x1000U
++#define GPU_DVFS_CLK_GATE_CTRL          0x0028U
++#define GPU_DVFS_VOLT_DBG               0x002CU
++#define GPU_DVFS_INDEX_CFG              0x008CU
++#define GPU_DVFS_INDEX_IDLE_CFG         0x0090U
++#define GPU_DVFS_IDLE_DISABLE_CFG       0x00D0U
++#define GPU_DVFS_INDEX_MASK             0x7U
++#define GPU_DVFS_FREQ_UPD_STATE         0x0098U
++#define GPU_DVFS_FREQ_UPD_TYPE_CFG      0x00A4U
++#define GPU_DVFS_UPD_HDSK_EN            BIT32(0)
++#define GPU_DVFS_UPD_DELAY_EN           BIT32(1)
++
++/* Mali-G57 Valhall JM control registers (0x23100000) */
++#define MALI_PA                         0x23100000ULL
++#define MALI_SIZE                       0x10000U
++#define MALI_GPU_ID                     0x0000U
++#define MALI_L2_FEATURES                0x0004U
++#define MALI_CORE_FEATURES              0x0008U
++#define MALI_TILER_FEATURES             0x000CU
++#define MALI_MEM_FEATURES               0x0010U
++#define MALI_MMU_FEATURES               0x0014U
++#define MALI_AS_PRESENT                 0x0018U
++#define MALI_JS_PRESENT                 0x001CU
++#define MALI_GPU_IRQ_RAWSTAT            0x0020U
++#define MALI_GPU_IRQ_CLEAR              0x0024U
++#define MALI_GPU_IRQ_MASK               0x0028U
++#define MALI_GPU_IRQ_STATUS             0x002CU
++#define MALI_GPU_COMMAND                0x0030U
++#define MALI_GPU_STATUS                 0x0034U
++#define MALI_GPU_FAULTSTATUS            0x003CU
++#define MALI_GPU_FAULTADDR_LO           0x0040U
++#define MALI_GPU_FAULTADDR_HI           0x0044U
++#define MALI_AFBC_FEATURES              0x004CU
++#define MALI_GPU_FEATURES_LO            0x0060U
++#define MALI_GPU_FEATURES_HI            0x0064U
++#define MALI_THREAD_MAX_THREADS         0x00A0U
++#define MALI_THREAD_MAX_WORKGROUP       0x00A4U
++#define MALI_THREAD_MAX_BARRIER         0x00A8U
++#define MALI_THREAD_FEATURES            0x00ACU
++#define MALI_TEXTURE_FEATURES_0         0x00B0U
++#define MALI_TEXTURE_FEATURES_1         0x00B4U
++#define MALI_TEXTURE_FEATURES_2         0x00B8U
++#define MALI_TEXTURE_FEATURES_3         0x00BCU
++#define MALI_JS0_FEATURES               0x00C0U
++#define MALI_SHADER_PRESENT_LO          0x0100U
++#define MALI_SHADER_PRESENT_HI          0x0104U
++#define MALI_TILER_PRESENT_LO           0x0110U
++#define MALI_TILER_PRESENT_HI           0x0114U
++#define MALI_L2_PRESENT_LO              0x0120U
++#define MALI_L2_PRESENT_HI              0x0124U
++#define MALI_SHADER_READY_LO            0x0140U
++#define MALI_TILER_READY_LO             0x0150U
++#define MALI_L2_READY_LO                0x0160U
++#define MALI_SHADER_PWRON_LO            0x0180U
++#define MALI_TILER_PWRON_LO             0x0190U
++#define MALI_L2_PWRON_LO                0x01A0U
++#define MALI_SHADER_PWRTRANS_LO         0x0200U
++#define MALI_TILER_PWRTRANS_LO          0x0210U
++#define MALI_L2_PWRTRANS_LO             0x0220U
++#define MALI_COHERENCY_FEATURES         0x0300U
++#define MALI_COHERENCY_ENABLE           0x0304U
++#define MALI_THREAD_TLS_ALLOC           0x0310U
++#define MALI_STACK_PRESENT_LO           0x0E00U
++#define MALI_STACK_PRESENT_HI           0x0E04U
++
++#define MALI_CMD_SOFT_RESET             0x1U
++#define MALI_CMD_CYCLE_COUNT_START      0x5U
++#define MALI_CMD_CLEAN_INV_CACHES       0x8U
++
++#define MALI_IRQ_GPU_FAULT              BIT32(0)
++#define MALI_IRQ_MULTIPLE_GPU_FAULTS    BIT32(7)
++#define MALI_IRQ_RESET_COMPLETED        BIT32(8)
++#define MALI_IRQ_CLEAN_CACHES_DONE      BIT32(17)
++#define MALI_COHERENCY_NONE             0x1FU
++#define MALI_SPI_INTID                  92U
++
++/* Job Manager registers (0x1000) & JS0..2 (0x1800 + s*0x80) */
++#define MALI_JOB_IRQ_RAWSTAT            0x1000U
++#define MALI_JOB_IRQ_CLEAR              0x1004U
++#define MALI_JOB_IRQ_MASK               0x1008U
++#define MALI_JOB_IRQ_STATUS             0x100CU
++#define MALI_JS_REG(s, off)             (0x1800U + (((uint32_t)(s)) << 7) + (off))
++#define MALI_JS_HEAD_LO                 0x00U
++#define MALI_JS_HEAD_HI                 0x04U
++#define MALI_JS_STATUS                  0x24U
++#define MALI_JS_HEAD_NEXT_LO            0x40U
++#define MALI_JS_HEAD_NEXT_HI            0x44U
++#define MALI_JS_AFFINITY_NEXT_LO        0x50U
++#define MALI_JS_AFFINITY_NEXT_HI        0x54U
++#define MALI_JS_CONFIG_NEXT             0x58U
++#define MALI_JS_COMMAND_NEXT            0x60U
++#define MALI_JS_CMD_START               0x1U
++#define MALI_JS_CFG_FLAGS               ((3U << 8) | (3U << 12) | (8U << 16))
++#define MALI_JOB_TYPE_NULL              1U
++#define MALI_JOB_TYPE_WRITE_VALUE       2U
++#define MALI_WV_TYPE_CYCLE_COUNTER      1U
++#define MALI_WV_TYPE_SYSTEM_TIMESTAMP   2U
++#define MALI_WV_TYPE_IMM64              7U
++
++/* MMU registers (0x2000) & AS0 (0x2400) */
++#define MALI_MMU_IRQ_RAWSTAT            0x2000U
++#define MALI_MMU_IRQ_CLEAR              0x2004U
++#define MALI_MMU_IRQ_MASK               0x2008U
++#define MALI_MMU_IRQ_STATUS             0x200CU
++#define MALI_AS0_TRANSTAB_LO            0x2400U
++#define MALI_AS0_TRANSTAB_HI            0x2404U
++#define MALI_AS0_MEMATTR_LO             0x2408U
++#define MALI_AS0_MEMATTR_HI             0x240CU
++#define MALI_AS0_LOCKADDR_LO            0x2410U
++#define MALI_AS0_LOCKADDR_HI            0x2414U
++#define MALI_AS0_COMMAND                0x2418U
++#define MALI_AS0_FAULTSTATUS            0x241CU
++#define MALI_AS0_FAULTADDR_LO           0x2420U
++#define MALI_AS0_FAULTADDR_HI           0x2424U
++#define MALI_AS0_STATUS                 0x2428U
++#define MALI_AS0_TRANSCFG_LO            0x2430U
++#define MALI_AS0_TRANSCFG_HI            0x2434U
++#define MALI_AS_CMD_UPDATE              0x1U
++#define MALI_AS_CMD_LOCK                0x2U
++#define MALI_AS_CMD_FLUSH_PT            0x4U
++#define MALI_AS_ACTIVE                  BIT32(0)
++
++/* Below-4 GB GPU VA layout */
++#define MALI_TEST_DESC_VA               0x01000000ULL
++#define MALI_TEST_TARGET_VA             0x01004000ULL
++#define MALI_VA_START                   0x04000000ULL
++#define MALI_VA_END                     0xF0000000ULL
++#define MALI_VA_GRANULE                 0x4000ULL
++
++static vm_offset_t v_pmu;
++static vm_offset_t v_aon;
++static vm_offset_t v_gpu_apb;
++static vm_offset_t v_gpu_dvfs;
++static vm_offset_t v_mali;
++
++static bool mali_is_ready;
++static bool mali_irq_attached;
++static int mali_wait_event;
++
++static uint32_t isr_irq_count;
++static uint32_t isr_gpu_seen;
++static uint32_t isr_mmu_seen;
++static uint32_t isr_mmu_fault_st;
++static uint64_t isr_mmu_fault_addr;
++static uint32_t isr_slot_err[2];
++static bool mali_needs_reset;
++
++static uint64_t mali_next_fence;
++static uint64_t slot_pending_fence[2];
++static uint32_t boot_job_seen[2];
++
++/* Cached Mali hardware parameters for DRM_PANFROST_PARAM_* (0..40) */
++static uint64_t mali_params[41];
++
++static LCK_GRP_DECLARE(mali_lck_grp, "hakios-mali");
++static LCK_MTX_DECLARE(mali_mmu_lock, &mali_lck_grp);
++static LCK_MTX_DECLARE(mali_va_lock, &mali_lck_grp);
++static LCK_MTX_DECLARE(mali_slot_lock0, &mali_lck_grp);
++static LCK_MTX_DECLARE(mali_slot_lock1, &mali_lck_grp);
++static LCK_MTX_DECLARE(mali_cache_lock, &mali_lck_grp);
++
++static char rmx_gpu_cache[9][320];
++static volatile uint32_t mali_sub_cnt[2];
++static volatile uint32_t mali_done_cnt[2];
++static volatile uint32_t mali_fail_cnt[2];
++
++void
++hakios_rmx3511_gpu_dump_cached(void)
++{
++	for (uint32_t i = 0; i < 9U; i++) {
++		if (rmx_gpu_cache[i][0] != '\0') {
++			say("%s", rmx_gpu_cache[i]);
++		}
++	}
++}
++
++void
++hakios_mali_record_test(const char *line)
++{
++	if (line != NULL && line[0] != 0) {
++		(void)snprintf(rmx_gpu_cache[4], sizeof(rmx_gpu_cache[4]),
++		    "rmx3511-gpu: %s\n", line);
++		say("%s", rmx_gpu_cache[4]);
++		(void)snprintf(rmx_gpu_cache[5], sizeof(rmx_gpu_cache[5]),
++		    "rmx3511-gpu: stats sub=%u/%u done=%u/%u fail=%u/%u err=0x%x/0x%x mmu=0x%x@0x%llx\n",
++		    __atomic_load_n(&mali_sub_cnt[0], __ATOMIC_SEQ_CST),
++		    __atomic_load_n(&mali_sub_cnt[1], __ATOMIC_SEQ_CST),
++		    __atomic_load_n(&mali_done_cnt[0], __ATOMIC_SEQ_CST),
++		    __atomic_load_n(&mali_done_cnt[1], __ATOMIC_SEQ_CST),
++		    __atomic_load_n(&mali_fail_cnt[0], __ATOMIC_SEQ_CST),
++		    __atomic_load_n(&mali_fail_cnt[1], __ATOMIC_SEQ_CST),
++		    isr_slot_err[0], isr_slot_err[1], isr_mmu_fault_st,
++		    (unsigned long long)isr_mmu_fault_addr);
++		say("%s", rmx_gpu_cache[5]);
++		isr_slot_err[0] = 0U;
++		isr_slot_err[1] = 0U;
++		isr_mmu_fault_st = 0U;
++		isr_mmu_fault_addr = 0ULL;
++	}
++}
++
++static bool
++rmx3511_board_active(void)
++{
++	DTEntry entry = NULL;
++	const void *prop = NULL;
++	unsigned int len = 0;
++
++	if (SecureDTLookupEntry(NULL, "/chosen", &entry) != kSuccess) {
++		return false;
++	}
++	if (SecureDTGetProperty(entry, "darwin-board", &prop, &len) != kSuccess) {
++		return false;
++	}
++	return len >= 7 && memcmp(prop, "rmx3511", 7) == 0;
++}
++
++static bool
++map_block(vm_offset_t *out, uint64_t pa, vm_size_t sz, const char *name)
++{
++	vm_offset_t va = ml_io_map((vm_offset_t)pa, sz);
++
++	if (va == 0) {
++		say("rmx3511-gpu: ml_io_map failed for %s (0x%llx)\n", name, pa);
++		return false;
++	}
++	*out = va;
++	return true;
++}
++
++/* ---- Stage A: PMU power domain, AON/GPU APB clocks, Mali core power ---- */
++
++static bool
++rmx_gpu_power_on(void)
++{
++	uint32_t cfg0, pwr, rst0;
++	uint32_t top_st = PMU_PD_STATE_SHUTDOWN, c0_st = 0, waited = 0;
++
++	say("rmx3511-gpu: step pmu_apb 0x%llx\n", PMU_APB_PA);
++	cfg0 = rd(v_pmu + PMU_PD_GPU_TOP_CFG_0);
++	pwr = rd(v_pmu + PMU_PWR_STATUS_DBG_4);
++	rst0 = rd(v_pmu + PMU_SYS_SOFT_RST_0);
++
++	if ((rst0 & PMU_GPU_TOP_SOFT_RST) != 0) {
++		wr(v_pmu + PMU_SYS_SOFT_RST_0, rst0 & ~PMU_GPU_TOP_SOFT_RST);
++		spin_us(10U);
++	}
++
++	wr(v_pmu + PMU_PD_GPU_TOP_CFG_0, cfg0 & ~PMU_PD_GPU_TOP_FORCE_SHUTDOWN);
++	spin_us(100U);
++
++	for (uint32_t i = 0; i < 20000U; i++) {
++		pwr = rd(v_pmu + PMU_PWR_STATUS_DBG_4);
++		top_st = (pwr >> PMU_PD_GPU_TOP_STATE_SHIFT) & PMU_PD_STATE_MASK;
++		c0_st = (pwr >> PMU_PD_GPU_C0_STATE_SHIFT) & PMU_PD_STATE_MASK;
++		if (top_st == PMU_PD_STATE_ACTIVE) {
++			break;
++		}
++		spin_us(1U);
++		waited += 10U;
++	}
++
++	say("rmx3511-gpu: pmu cfg0=0x%08x pwr_dbg4=0x%08x top=0x%x c0=0x%x (%uus)\n",
++	    rd(v_pmu + PMU_PD_GPU_TOP_CFG_0), pwr, top_st, c0_st, waited);
++	if (top_st == PMU_PD_STATE_SHUTDOWN) {
++		(void)snprintf(rmx_gpu_cache[0], sizeof(rmx_gpu_cache[0]),
++		    "rmx3511-gpu: cached FAIL pmu_shutdown cfg0=0x%08x pwr=0x%08x rst0=0x%08x\n",
++		    rd(v_pmu + PMU_PD_GPU_TOP_CFG_0), pwr, rst0);
++		return false;
++	}
++	return true;
++}
++
++static vm_offset_t v_gpu_adi, v_gpu_adi_slave;
++
++static uint16_t g_vgpu_before, g_vgpu_after;
++
++
++
++static int
++
++gpu_adi_wait_empty(void)
++
++{
++
++	for (uint32_t i = 0; i < 50000U; i++) {
++
++		if (rd(v_gpu_adi + 0x30U) & BIT32(10)) {
++
++			return 0;
++
++		}
++
++		spin_us(1U);
++
++	}
++
++	return -1;
++
++}
++
++
++
++static int
++
++gpu_adi_read16(uint32_t reg_off, uint16_t *out)
++
++{
++
++	uint32_t paddr = (uint32_t)(0x64220000ULL + reg_off);
++
++	uint32_t expect_tag = (paddr & 0x1ffffU) >> 2;
++
++	if (!v_gpu_adi || !v_gpu_adi_slave) { return -3; }
++
++	if (gpu_adi_wait_empty() != 0) { return -1; }
++
++	wr(v_gpu_adi + 0x28U, paddr);
++
++	for (uint32_t i = 0; i < 50000U; i++) {
++
++		uint32_t val = rd(v_gpu_adi + 0x2CU);
++
++		if (!(val & BIT32(31)) && (((val >> 16) & 0x7fffU) == expect_tag)) {
++
++			*out = (uint16_t)(val & 0xffffU);
++
++			return 0;
++
++		}
++
++		spin_us(1U);
++
++	}
++
++	return -2;
++
++}
++
++
++
++static int
++
++gpu_adi_write16(uint32_t reg_off, uint16_t val)
++
++{
++
++	if (!v_gpu_adi || !v_gpu_adi_slave) { return -3; }
++
++	for (uint32_t i = 0; i < 50000U; i++) {
++
++		if (!(rd(v_gpu_adi + 0x30U) & BIT32(11))) {
++
++			wr(v_gpu_adi_slave + reg_off, (uint32_t)val);
++
++			return gpu_adi_wait_empty();
++
++		}
++
++		spin_us(1U);
++
++	}
++
++	return -1;
++
++}
++
++static void
++rmx_gpu_clock_on(void)
++{
++	uint32_t core_clk, mem_clk, sys_clk, qos, dvfs_idx, dvfs_upd;
++
++	wr(v_aon + AON_APB_EB0_SET, AON_APB_GPU_EB);
++	spin_us(50U);
++
++	core_clk = rd(v_gpu_apb + GPU_APB_CORE_CLK);
++	mem_clk = rd(v_gpu_apb + GPU_APB_MEM_CLK);
++	sys_clk = rd(v_gpu_apb + GPU_APB_SYS_CLK);
++	qos = rd(v_gpu_apb + GPU_APB_NIC400_QOS);
++
++	wr(v_gpu_apb + GPU_APB_CORE_CLK, core_clk | GPU_APB_CLK_GATE_EN);
++	wr(v_gpu_apb + GPU_APB_MEM_CLK, mem_clk | GPU_APB_CLK_GATE_EN);
++	wr(v_gpu_apb + GPU_APB_SYS_CLK, sys_clk | GPU_APB_CLK_GATE_EN);
++	spin_us(200U);
++
++	dvfs_idx = rd(v_gpu_dvfs + GPU_DVFS_INDEX_CFG);
++	dvfs_upd = rd(v_gpu_dvfs + GPU_DVFS_FREQ_UPD_TYPE_CFG);
++	wr(v_gpu_dvfs + GPU_DVFS_FREQ_UPD_TYPE_CFG,
++	    (dvfs_upd & ~(GPU_DVFS_UPD_HDSK_EN | GPU_DVFS_UPD_DELAY_EN)) |
++	    GPU_DVFS_UPD_HDSK_EN);
++	if (!v_gpu_adi) { v_gpu_adi = ml_io_map((vm_offset_t)0x64200000ULL, 0x1000U); }
++
++	if (!v_gpu_adi_slave) { v_gpu_adi_slave = ml_io_map((vm_offset_t)0x64220000ULL, 0x2000U); }
++
++	int32_t target_opp = 2;
++
++	(void)PE_parse_boot_argn("mali_opp", &target_opp, sizeof(target_opp));
++
++	if (target_opp < 0) { target_opp = 0; }
++
++	if (target_opp > 4) { target_opp = 4; }
++
++	uint32_t opp_u = (uint32_t)target_opp & GPU_DVFS_INDEX_MASK;
++
++	uint16_t target_vsel = (opp_u >= 3U) ? 0x104U : ((opp_u >= 1U) ? 0x0F0U : 0x0E0U);
++
++	g_vgpu_before = 0; g_vgpu_after = 0;
++
++	if (gpu_adi_read16(0x1854U, &g_vgpu_before) == 0) {
++
++		g_vgpu_after = g_vgpu_before;
++
++		if ((g_vgpu_before & 0x1FFU) < target_vsel) {
++
++			(void)gpu_adi_write16(0x1BD0U, 0x6E7FU);
++
++			(void)gpu_adi_write16(0x1854U, (uint16_t)((g_vgpu_before & ~0x1FFU) | target_vsel));
++
++			(void)gpu_adi_write16(0x1BD0U, 0U);
++
++			spin_us(500U);
++
++			(void)gpu_adi_read16(0x1854U, &g_vgpu_after);
++
++		}
++
++	}
++
++	wr(v_aon + AON_APB_EB1_SET, AON_APB_DVFS_TOP_EB);
++
++	wr(v_aon + 0x013CU, rd(v_aon + 0x013CU) | BIT32(2));
++
++	spin_us(50U);
++
++	if ((g_vgpu_after & 0x1FFU) >= target_vsel) {
++
++		uint32_t map_off = GPU_DVFS_CORE_INDEX0_MAP + opp_u * 4U;
++
++		wr(v_gpu_dvfs + map_off, rd(v_gpu_dvfs + map_off) & ~0x1C000U);
++
++		wr(v_gpu_dvfs + GPU_DVFS_IDLE_DISABLE_CFG, 1U);
++
++		wr(v_gpu_dvfs + GPU_DVFS_INDEX_IDLE_CFG, opp_u);
++
++		wr(v_gpu_dvfs + GPU_DVFS_INDEX_CFG, (dvfs_idx & ~GPU_DVFS_INDEX_MASK) | opp_u);
++
++		{
++
++			vm_offset_t v_td = ml_io_map((vm_offset_t)TOPDVFS_PA, TOPDVFS_SIZE);
++
++			if (v_td) {
++
++				wr(v_td + 0x18U, rd(v_td + 0x18U) & ~((0x7U << 1) | BIT32(20)));
++
++				wr(v_td + 0x150U, rd(v_td + 0x150U) & ~BIT32(1));
++
++			}
++
++		}
++
++	}
++
++	spin_us(1000U);
++
++	wr(v_gpu_apb + GPU_APB_NIC400_QOS,
++	    (qos & ~0x1FFFFU) | GPU_APB_QOS_SEL);
++	spin_us(100U);
++}
++
++static bool
++mali_soft_reset(void)
++{
++	uint32_t raw = 0, waited = 0;
++
++	wr(v_mali + MALI_GPU_IRQ_CLEAR, 0xFFFFFFFFU);
++	wr(v_mali + MALI_GPU_IRQ_MASK, 0U);
++	wr(v_mali + MALI_GPU_COMMAND, MALI_CMD_SOFT_RESET);
++
++	for (uint32_t i = 0; i < 5000U; i++) {
++		raw = rd(v_mali + MALI_GPU_IRQ_RAWSTAT);
++		if ((raw & MALI_IRQ_RESET_COMPLETED) != 0) {
++			wr(v_mali + MALI_GPU_IRQ_CLEAR, MALI_IRQ_RESET_COMPLETED);
++			return true;
++		}
++		spin_us(10U);
++		waited += 10U;
++	}
++	say("rmx3511-gpu: SOFT_RESET timeout after %uus (raw=0x%08x)\n", waited, raw);
++	return false;
++}
++
++static bool
++mali_power_domain(const char *name, uint32_t present_off, uint32_t pwron_off,
++    uint32_t ready_off, uint32_t pwrtrans_off, uint32_t *out_ready)
++{
++	uint32_t present = rd(v_mali + present_off);
++	uint32_t ready = 0, trans = 0;
++
++	if (present == 0) {
++		if (out_ready != NULL) {
++			*out_ready = 0;
++		}
++		return false;
++	}
++	wr(v_mali + pwron_off, present);
++	for (uint32_t i = 0; i < 2000U; i++) {
++		ready = rd(v_mali + ready_off);
++		trans = rd(v_mali + pwrtrans_off);
++		if ((ready & present) == present && trans == 0) {
++			if (out_ready != NULL) {
++				*out_ready = ready;
++			}
++			return true;
++		}
++		spin_us(10U);
++	}
++	if (out_ready != NULL) {
++		*out_ready = ready;
++	}
++	say("rmx3511-gpu: %s timeout present=0x%x ready=0x%x trans=0x%x\n",
++	    name, present, ready, trans);
++	return false;
++}
++
++static bool
++mali_power_all_domains(uint32_t *l2, uint32_t *tiler, uint32_t *shader)
++{
++	wr(v_mali + MALI_COHERENCY_ENABLE, MALI_COHERENCY_NONE);
++	return mali_power_domain("L2", MALI_L2_PRESENT_LO, MALI_L2_PWRON_LO,
++	           MALI_L2_READY_LO, MALI_L2_PWRTRANS_LO, l2) &&
++	       mali_power_domain("TILER", MALI_TILER_PRESENT_LO, MALI_TILER_PWRON_LO,
++	           MALI_TILER_READY_LO, MALI_TILER_PWRTRANS_LO, tiler) &&
++	       mali_power_domain("SHADER", MALI_SHADER_PRESENT_LO, MALI_SHADER_PWRON_LO,
++	           MALI_SHADER_READY_LO, MALI_SHADER_PWRTRANS_LO, shader);
++}
++
++static void
++mali_cache_params(uint32_t gpu_id)
++{
++	uint64_t l2_pres = rd(v_mali + MALI_L2_PRESENT_LO) |
++	    ((uint64_t)rd(v_mali + MALI_L2_PRESENT_HI) << 32);
++
++	mali_params[0] = (gpu_id >> 16) & 0xFFFFU;        /* GPU_PROD_ID */
++	mali_params[1] = gpu_id & 0xFFFFU;                /* GPU_REVISION */
++	mali_params[2] = rd(v_mali + MALI_SHADER_PRESENT_LO) |
++	    ((uint64_t)rd(v_mali + MALI_SHADER_PRESENT_HI) << 32);
++	mali_params[3] = rd(v_mali + MALI_TILER_PRESENT_LO) |
++	    ((uint64_t)rd(v_mali + MALI_TILER_PRESENT_HI) << 32);
++	mali_params[4] = l2_pres;
++	mali_params[5] = rd(v_mali + MALI_STACK_PRESENT_LO) |
++	    ((uint64_t)rd(v_mali + MALI_STACK_PRESENT_HI) << 32);
++	mali_params[6] = rd(v_mali + MALI_AS_PRESENT);
++	mali_params[7] = rd(v_mali + MALI_JS_PRESENT);
++	mali_params[8] = rd(v_mali + MALI_L2_FEATURES);
++	mali_params[9] = rd(v_mali + MALI_CORE_FEATURES);
++	mali_params[10] = rd(v_mali + MALI_TILER_FEATURES);
++	mali_params[11] = rd(v_mali + MALI_MEM_FEATURES);
++	mali_params[12] = rd(v_mali + MALI_MMU_FEATURES);
++	mali_params[13] = rd(v_mali + MALI_THREAD_FEATURES);
++	mali_params[14] = rd(v_mali + MALI_THREAD_MAX_THREADS);
++	mali_params[15] = rd(v_mali + MALI_THREAD_MAX_WORKGROUP);
++	mali_params[16] = rd(v_mali + MALI_THREAD_MAX_BARRIER);
++	mali_params[17] = rd(v_mali + MALI_COHERENCY_FEATURES);
++	mali_params[18] = rd(v_mali + MALI_TEXTURE_FEATURES_0);
++	mali_params[19] = rd(v_mali + MALI_TEXTURE_FEATURES_1);
++	mali_params[20] = rd(v_mali + MALI_TEXTURE_FEATURES_2);
++	mali_params[21] = rd(v_mali + MALI_TEXTURE_FEATURES_3);
++	for (uint32_t i = 0; i < 16U; i++) {
++		mali_params[22U + i] = rd(v_mali + MALI_JS0_FEATURES + (i * 4U));
++	}
++	mali_params[38] = (uint64_t)__builtin_popcountll(l2_pres); /* NR_CORE_GROUPS */
++	mali_params[39] = rd(v_mali + MALI_THREAD_TLS_ALLOC);      /* THREAD_TLS_ALLOC */
++	mali_params[40] = rd(v_mali + MALI_AFBC_FEATURES);         /* AFBC_FEATURES */
++}
++
++static bool
++rmx_mali_probe(void)
++{
++	uint32_t gpu_id, l2_ready = 0, tiler_ready = 0, shader_ready = 0;
++	bool rst_ok, pwr_ok;
++
++	gpu_id = rd(v_mali + MALI_GPU_ID);
++	if (gpu_id == 0 || gpu_id == 0xFFFFFFFFU) {
++		(void)snprintf(rmx_gpu_cache[0], sizeof(rmx_gpu_cache[0]),
++		    "rmx3511-gpu: cached FAIL bad GPU_ID=0x%08x pmu=0x%08x dvfs=0x%08x\n",
++		    gpu_id, rd(v_pmu + PMU_PWR_STATUS_DBG_4),
++		    rd(v_gpu_dvfs + GPU_DVFS_CGM_CFG_DBG));
++		return false;
++	}
++
++	rst_ok = mali_soft_reset();
++	mali_cache_params(gpu_id);
++	pwr_ok = mali_power_all_domains(&l2_ready, &tiler_ready, &shader_ready);
++
++	uint32_t pwr_dbg4 = rd(v_pmu + PMU_PWR_STATUS_DBG_4);
++	uint32_t dvfs_dbg = rd(v_gpu_dvfs + GPU_DVFS_CGM_CFG_DBG);
++	const char *status = (rst_ok && pwr_ok) ? "ok" : "incomplete";
++
++	(void)snprintf(rmx_gpu_cache[0], sizeof(rmx_gpu_cache[0]),
++	    "rmx3511-gpu: cached probe=%s rst=%u GPU_ID=0x%08x pmu=0x%08x dvfs=0x%08x idx=%x map=%x/%x/%x/%x/%x L2=%x TILER=%x SHADER=%x\n",
++	    status, (unsigned)rst_ok, gpu_id, pwr_dbg4, dvfs_dbg, rd(v_gpu_dvfs + GPU_DVFS_INDEX_CFG), rd(v_gpu_dvfs + 0x48U), rd(v_gpu_dvfs + 0x4CU), rd(v_gpu_dvfs + 0x50U), rd(v_gpu_dvfs + 0x54U), rd(v_gpu_dvfs + 0x58U), l2_ready, tiler_ready, shader_ready);
++	(void)snprintf(rmx_gpu_cache[1], sizeof(rmx_gpu_cache[1]),
++	    "rmx3511-gpu: cached L2=0x%08x MMU=0x%08x AS=0x%x JS=0x%x TLS=0x%llx AFBC=0x%llx STK=0x%llx\n",
++	    (uint32_t)mali_params[8], (uint32_t)mali_params[12], (uint32_t)mali_params[6],
++	    (uint32_t)mali_params[7], mali_params[39], mali_params[40], mali_params[5]);
++	(void)snprintf(rmx_gpu_cache[2], sizeof(rmx_gpu_cache[2]),
++	    "rmx3511-gpu: cached THR=%u/%u/%u/%08x JS0..2=%08x/%08x/%08x\n",
++	    (uint32_t)mali_params[14], (uint32_t)mali_params[15], (uint32_t)mali_params[16],
++	    (uint32_t)mali_params[13], (uint32_t)mali_params[22], (uint32_t)mali_params[23],
++	    (uint32_t)mali_params[24]);
++
++	say("%s", rmx_gpu_cache[0]);
++	say("%s", rmx_gpu_cache[1]);
++	return rst_ok && pwr_ok;
++}
++
++/* ---- Stage C: Sparse 4-level AS0 page-table slab pool & VA allocator ---- */
++
++struct mali_dma_page {
++	vm_offset_t kva;
++	vm_offset_t wc;
++	uint64_t pa;
++};
++
++#define MALI_PT_SLAB_MAX    512U
++
++struct mali_pt_slab {
++	vm_offset_t kva;
++	vm_offset_t wc;
++	uint64_t pa;
++	uint32_t used_mask; /* 4 x 4 KB sub-tables per 16 KB XNU page */
++};
++
++static struct mali_pt_slab mali_slabs[MALI_PT_SLAB_MAX];
++static uint32_t mali_slab_count;
++static uint64_t mali_pgd_pa;
++static volatile uint64_t *mali_pgd_wc;
++
++static bool
++mali_alloc_dma_page(struct mali_dma_page *out, const char *name)
++{
++	vm_offset_t kva = 0, wc;
++	uint64_t pa;
++
++	if (PAGE_SIZE != 0x4000U) {
++		say("rmx3511-gpu: unexpected PAGE_SIZE=0x%llx\n", (uint64_t)PAGE_SIZE);
++		return false;
++	}
++	if (kmem_alloc_contig(kernel_map, &kva, PAGE_SIZE, PAGE_MASK, 0, 0,
++	    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		say("rmx3511-gpu: kmem_alloc_contig failed for %s\n", name);
++		return false;
++	}
++	pa = kvtophys(kva);
++	/* Flush KMA_ZERO cachelines so subsequent wcomb writes are never evicted over. */
++	FlushPoC_DcacheRegion(kva, PAGE_SIZE);
++	wc = ml_io_map_wcomb((vm_offset_t)pa, PAGE_SIZE);
++	if (wc == 0) {
++		say("rmx3511-gpu: ml_io_map_wcomb failed for %s\n", name);
++		return false;
++	}
++	out->kva = kva;
++	out->wc = wc;
++	out->pa = pa;
++	return true;
++}
++
++static bool
++mali_alloc_pt_4k(volatile uint64_t **out_wc, uint64_t *out_pa)
++{
++	if (mali_slab_count > 0U) {
++		struct mali_pt_slab *last = &mali_slabs[mali_slab_count - 1U];
++
++		for (uint32_t slot = 0; slot < 4U; slot++) {
++			if ((last->used_mask & (1U << slot)) == 0U) {
++				last->used_mask |= (1U << slot);
++				*out_wc = (volatile uint64_t *)(last->wc + ((uint64_t)slot * 0x1000ULL));
++				*out_pa = last->pa + ((uint64_t)slot * 0x1000ULL);
++				return true;
++			}
++		}
++	}
++	if (mali_slab_count >= MALI_PT_SLAB_MAX) {
++		return false;
++	}
++	struct mali_dma_page p = { 0 };
++
++	if (!mali_alloc_dma_page(&p, "pt_4k")) {
++		return false;
++	}
++	struct mali_pt_slab *s = &mali_slabs[mali_slab_count++];
++	s->kva = p.kva;
++	s->wc = p.wc;
++	s->pa = p.pa;
++	s->used_mask = 1U;
++	*out_wc = (volatile uint64_t *)p.wc;
++	*out_pa = p.pa;
++	return true;
++}
++
++static volatile uint64_t *
++mali_pt_wc_for_pa(uint64_t table_pa)
++{
++	uint64_t base = table_pa & ~(uint64_t)(PAGE_SIZE - 1U);
++	uint64_t off = table_pa & (uint64_t)(PAGE_SIZE - 1U);
++
++	for (uint32_t i = 0; i < mali_slab_count; i++) {
++		if (mali_slabs[i].pa == base) {
++			return (volatile uint64_t *)(mali_slabs[i].wc + off);
++		}
++	}
++	return NULL;
++}
++
++static bool
++mali_as0_wait_ready(void)
++{
++	for (uint32_t i = 0; i < 1000U; i++) {
++		if ((rd(v_mali + MALI_AS0_STATUS) & MALI_AS_ACTIVE) == 0) {
++			return true;
++		}
++		spin_us(10U);
++	}
++	return false;
++}
++
++static bool
++mali_as0_load_locked(void)
++{
++	uint64_t transcfg;
++
++	(void)mali_as0_wait_ready();
++	wr(v_mali + MALI_AS0_TRANSTAB_LO, (uint32_t)(mali_pgd_pa & 0xFFFFFFFFULL));
++	wr(v_mali + MALI_AS0_TRANSTAB_HI, (uint32_t)(mali_pgd_pa >> 32));
++	wr(v_mali + MALI_AS0_MEMATTR_LO, 0x00004C88U); /* Attr0=0x88 IMPL_DEF, Attr1=0x4C NC */
++	wr(v_mali + MALI_AS0_MEMATTR_HI, 0U);
++	transcfg = 6ULL | (7ULL << 6) | (1ULL << 24);  /* AARCH64_4K | INA(7) | PTW_NC */
++	wr(v_mali + MALI_AS0_TRANSCFG_LO, (uint32_t)(transcfg & 0xFFFFFFFFULL));
++	wr(v_mali + MALI_AS0_TRANSCFG_HI, (uint32_t)(transcfg >> 32));
++	wr(v_mali + MALI_AS0_COMMAND, MALI_AS_CMD_UPDATE);
++	return mali_as0_wait_ready();
++}
++
++static void
++mali_as0_flush_pt_locked(uint64_t va, uint64_t size)
++{
++	uint64_t end = va + size - 1ULL;
++	uint64_t diff = va ^ end;
++	uint32_t log2_sz = diff == 0ULL ? 15U : (uint32_t)(64 - __builtin_clzll(diff));
++
++	if (log2_sz < 15U) {
++		log2_sz = 15U;
++	}
++	if (log2_sz > 48U) {
++		log2_sz = 48U;
++	}
++	uint64_t mask = (log2_sz >= 64U) ? ~0ULL : ((1ULL << log2_sz) - 1ULL);
++	uint64_t lockaddr = (va & ~mask) | (uint64_t)(log2_sz - 1U);
++
++	if (!mali_as0_wait_ready()) {
++		return;
++	}
++	wr(v_mali + MALI_AS0_LOCKADDR_LO, (uint32_t)(lockaddr & 0xFFFFFFFFULL));
++	wr(v_mali + MALI_AS0_LOCKADDR_HI, (uint32_t)(lockaddr >> 32));
++	wr(v_mali + MALI_AS0_COMMAND, MALI_AS_CMD_LOCK);
++	if (mali_as0_wait_ready()) {
++		wr(v_mali + MALI_AS0_COMMAND, MALI_AS_CMD_FLUSH_PT);
++		(void)mali_as0_wait_ready();
++	}
++}
++
++static volatile uint64_t *
++mali_walk_pte_locked(uint64_t va, bool alloc_missing)
++{
++	volatile uint64_t *tbl = mali_pgd_wc;
++	const uint32_t shifts[3] = { 39U, 30U, 21U };
++
++	if (tbl == NULL) {
++		return NULL;
++	}
++	for (uint32_t lvl = 0; lvl < 3U; lvl++) {
++		uint32_t idx = (uint32_t)((va >> shifts[lvl]) & 0x1FFULL);
++		uint64_t ent = tbl[idx];
++
++		if ((ent & 0x3ULL) != 0x3ULL) {
++			uint64_t next_pa = 0;
++			volatile uint64_t *next_wc = NULL;
++
++			if (!alloc_missing || !mali_alloc_pt_4k(&next_wc, &next_pa)) {
++				return NULL;
++			}
++			tbl[idx] = (next_pa & ~0xFFFULL) | 0x3ULL;
++			__asm__ volatile ("dsb sy" ::: "memory");
++			tbl = next_wc;
++		} else {
++			tbl = mali_pt_wc_for_pa(ent & 0x0000FFFFFFFFF000ULL);
++			if (tbl == NULL) {
++				return NULL;
++			}
++		}
++	}
++	return &tbl[(va >> 12) & 0x1FFULL];
++}
++
++static bool
++mali_map_4k_internal(uint64_t va, uint64_t phys, uint32_t flags)
++{
++	volatile uint64_t *pte;
++	uint64_t entry;
++
++	if ((va & 0xFFFULL) != 0 || (phys & 0xFFFULL) != 0) {
++		return false;
++	}
++	lck_mtx_lock(&mali_mmu_lock);
++	pte = mali_walk_pte_locked(va, true);
++	if (pte == NULL) {
++		lck_mtx_unlock(&mali_mmu_lock);
++		return false;
++	}
++	entry = (phys & ~0xFFFULL) |
++	    (1ULL << 10) |
++	    ((flags & HAKIOS_MALI_MAP_RO) ? (3ULL << 6) : (1ULL << 6)) |
++	    ((flags & HAKIOS_MALI_MAP_NC) ? (1ULL << 2) : (3ULL << 8)) |
++	    ((flags & HAKIOS_MALI_MAP_NOEXEC) ? (1ULL << 54) : 0ULL) |
++	    0x3ULL;
++	*pte = entry;
++	lck_mtx_unlock(&mali_mmu_lock);
++	return true;
++}
++
++bool
++hakios_mali_map(uint64_t address, uint64_t phys, uint32_t flags)
++{
++	if (!mali_is_ready || address < MALI_VA_START || address >= MALI_VA_END) {
++		return false;
++	}
++	return mali_map_4k_internal(address, phys, flags);
++}
++
++void
++hakios_mali_mapped(void)
++{
++	__asm__ volatile ("dsb sy" ::: "memory");
++	if (mali_is_ready) {
++		lck_mtx_lock(&mali_mmu_lock);
++		mali_as0_flush_pt_locked(0ULL, (1ULL << 48));
++		lck_mtx_unlock(&mali_mmu_lock);
++	}
++}
++
++bool
++hakios_mali_unmap(uint64_t address, uint64_t size)
++{
++	if (!mali_is_ready || size == 0 || (address & 0xFFFULL) != 0 || (size & 0xFFFULL) != 0) {
++		return false;
++	}
++	lck_mtx_lock(&mali_mmu_lock);
++	for (uint64_t off = 0; off < size; off += 0x1000ULL) {
++		volatile uint64_t *pte = mali_walk_pte_locked(address + off, false);
++		if (pte != NULL) {
++			*pte = 0ULL;
++		}
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++	mali_as0_flush_pt_locked(address, size);
++	lck_mtx_unlock(&mali_mmu_lock);
++	return true;
++}
++
++void
++hakios_mali_to_memory(void *start, uint64_t size)
++{
++	if (start != NULL && size != 0) {
++		FlushPoC_DcacheRegion((vm_offset_t)start, (size_t)size);
++	}
++}
++
++/* Below-4 GB coalescing GPU VA free-list */
++#define MALI_VA_FREE_MAX    1024U
++static struct {
++	uint64_t start;
++	uint64_t size;
++} mali_va_free[MALI_VA_FREE_MAX] = {
++	{ MALI_VA_START, MALI_VA_END - MALI_VA_START }
++};
++static uint32_t mali_va_free_cnt = 1U;
++
++static inline uint64_t
++mali_va_span(uint64_t size)
++{
++	return (size + MALI_VA_GRANULE - 1ULL) & ~(MALI_VA_GRANULE - 1ULL);
++}
++
++uint64_t
++hakios_mali_address(uint64_t size)
++{
++	uint64_t span, addr = 0;
++
++	if (!mali_is_ready || size == 0 || size > MALI_VA_END - MALI_VA_START) {
++		return 0;
++	}
++	span = mali_va_span(size);
++	lck_mtx_lock(&mali_va_lock);
++	for (uint32_t i = 0; i < mali_va_free_cnt; i++) {
++		if (mali_va_free[i].size >= span) {
++			addr = mali_va_free[i].start;
++			mali_va_free[i].start += span;
++			mali_va_free[i].size -= span;
++			if (mali_va_free[i].size == 0) {
++				memmove(&mali_va_free[i], &mali_va_free[i + 1U],
++				    (--mali_va_free_cnt - i) * sizeof(mali_va_free[0]));
++			}
++			break;
++		}
++	}
++	lck_mtx_unlock(&mali_va_lock);
++	return addr;
++}
++
++void
++hakios_mali_address_free(uint64_t address, uint64_t size)
++{
++	uint64_t span = mali_va_span(size);
++	uint32_t at;
++
++	if (!mali_is_ready || address < MALI_VA_START || size == 0) {
++		return;
++	}
++	lck_mtx_lock(&mali_va_lock);
++	for (at = 0; at < mali_va_free_cnt && mali_va_free[at].start < address; at++) {
++	}
++	if ((at > 0U && mali_va_free[at - 1U].start + mali_va_free[at - 1U].size > address) ||
++	    (at < mali_va_free_cnt && address + span > mali_va_free[at].start)) {
++		lck_mtx_unlock(&mali_va_lock);
++		return;
++	}
++	if (at > 0U && mali_va_free[at - 1U].start + mali_va_free[at - 1U].size == address) {
++		mali_va_free[at - 1U].size += span;
++		if (at < mali_va_free_cnt && address + span == mali_va_free[at].start) {
++			mali_va_free[at - 1U].size += mali_va_free[at].size;
++			memmove(&mali_va_free[at], &mali_va_free[at + 1U],
++			    (--mali_va_free_cnt - at) * sizeof(mali_va_free[0]));
++		}
++	} else if (at < mali_va_free_cnt && address + span == mali_va_free[at].start) {
++		mali_va_free[at].start = address;
++		mali_va_free[at].size += span;
++	} else if (mali_va_free_cnt < MALI_VA_FREE_MAX) {
++		memmove(&mali_va_free[at + 1U], &mali_va_free[at],
++		    (mali_va_free_cnt++ - at) * sizeof(mali_va_free[0]));
++		mali_va_free[at].start = address;
++		mali_va_free[at].size = span;
++	}
++	lck_mtx_unlock(&mali_va_lock);
++}
++
++/* ---- Stage B/C: SPI 92 IRQ, cache flush, dual-slot JS0/JS1 submit & recovery ---- */
++
++static void
++rmx_mali_irq_handler(__unused void *context, uint32_t intid)
++{
++	uint32_t gpu_st = rd(v_mali + MALI_GPU_IRQ_STATUS);
++	uint32_t mmu_st = rd(v_mali + MALI_MMU_IRQ_STATUS);
++	uint32_t job_st = rd(v_mali + MALI_JOB_IRQ_STATUS);
++
++	if (mmu_st != 0) {
++		isr_mmu_fault_st = rd(v_mali + MALI_AS0_FAULTSTATUS);
++		isr_mmu_fault_addr = ((uint64_t)rd(v_mali + MALI_AS0_FAULTADDR_HI) << 32) |
++		    rd(v_mali + MALI_AS0_FAULTADDR_LO);
++		__atomic_fetch_or(&isr_mmu_seen, mmu_st, __ATOMIC_SEQ_CST);
++		__atomic_store_n(&mali_needs_reset, true, __ATOMIC_SEQ_CST);
++		wr(v_mali + MALI_MMU_IRQ_CLEAR, mmu_st);
++	}
++	if (gpu_st != 0) {
++		if ((gpu_st & (MALI_IRQ_GPU_FAULT | MALI_IRQ_MULTIPLE_GPU_FAULTS)) != 0) {
++			__atomic_store_n(&mali_needs_reset, true, __ATOMIC_SEQ_CST);
++		}
++		__atomic_fetch_or(&isr_gpu_seen, gpu_st, __ATOMIC_SEQ_CST);
++		wr(v_mali + MALI_GPU_IRQ_CLEAR, gpu_st);
++	}
++	if (job_st != 0) {
++		for (uint32_t s = 0; s < 2U; s++) {
++			uint32_t bits = BIT32(s) | BIT32(s + 16U);
++
++			if ((job_st & bits) != 0) {
++				__atomic_store_n(&boot_job_seen[s],
++				    boot_job_seen[s] | (job_st & bits), __ATOMIC_SEQ_CST);
++				if ((job_st & BIT32(s)) != 0) {
++					__atomic_fetch_add(&mali_done_cnt[s], 1U, __ATOMIC_SEQ_CST);
++				}
++				if ((job_st & BIT32(s + 16U)) != 0) {
++					__atomic_fetch_add(&mali_fail_cnt[s], 1U, __ATOMIC_SEQ_CST);
++					isr_slot_err[s] = rd(v_mali + MALI_JS_REG(s, MALI_JS_STATUS));
++					__atomic_store_n(&mali_needs_reset, true, __ATOMIC_SEQ_CST);
++				}
++			}
++		}
++		wr(v_mali + MALI_JOB_IRQ_CLEAR, job_st);
++		(void)rd(v_mali + MALI_JOB_IRQ_RAWSTAT);
++		for (uint32_t s = 0; s < 2U; s++) {
++			if ((job_st & (BIT32(s) | BIT32(s + 16U))) != 0) {
++				__atomic_store_n(&slot_pending_fence[s], 0ULL, __ATOMIC_SEQ_CST);
++			}
++		}
++	}
++	if ((gpu_st | mmu_st | job_st) != 0) {
++		__atomic_fetch_add(&isr_irq_count, 1U, __ATOMIC_SEQ_CST);
++		thread_wakeup((event_t)&mali_wait_event);
++	}
++}
++
++static void
++mali_enable_irqs(void)
++{
++	wr(v_mali + MALI_GPU_IRQ_CLEAR, 0xFFFFFFFFU);
++	wr(v_mali + MALI_MMU_IRQ_CLEAR, 0xFFFFFFFFU);
++	wr(v_mali + MALI_JOB_IRQ_CLEAR, 0xFFFFFFFFU);
++	wr(v_mali + MALI_JOB_IRQ_MASK, 0x00070007U);
++	wr(v_mali + MALI_MMU_IRQ_MASK, 0x00FF00FFU);
++	wr(v_mali + MALI_GPU_IRQ_MASK,
++	    MALI_IRQ_GPU_FAULT | MALI_IRQ_MULTIPLE_GPU_FAULTS);
++}
++
++static bool
++rmx_gpu_setup_irq(void)
++{
++	if (mali_irq_attached) {
++		return true;
++	}
++	wr(v_mali + MALI_GPU_IRQ_CLEAR, 0xFFFFFFFFU);
++	wr(v_mali + MALI_MMU_IRQ_CLEAR, 0xFFFFFFFFU);
++	wr(v_mali + MALI_JOB_IRQ_CLEAR, 0xFFFFFFFFU);
++
++	if (gic_v3_spi_attach(MALI_SPI_INTID, false, rmx_mali_irq_handler, NULL) != KERN_SUCCESS) {
++		say("rmx3511-gpu: gic_v3_spi_attach(%u) failed\n", MALI_SPI_INTID);
++		return false;
++	}
++	mali_enable_irqs();
++	gic_v3_spi_unmask(MALI_SPI_INTID);
++	mali_irq_attached = true;
++	return true;
++}
++
++static bool
++mali_recover_hw(const char *why)
++{
++	(void)snprintf(rmx_gpu_cache[5], sizeof(rmx_gpu_cache[5]),
++	    "rmx3511-gpu: recover(%s) js0=0x%x(0x%08x%08x) js1=0x%x(0x%08x%08x) isr=0x%x/%x/%x raw=0x%x/0x%x as0=0x%x(0x%08x%08x)\n",
++	    why,
++	    rd(v_mali + MALI_JS_REG(0, MALI_JS_STATUS)),
++	    rd(v_mali + MALI_JS_REG(0, MALI_JS_HEAD_HI)),
++	    rd(v_mali + MALI_JS_REG(0, MALI_JS_HEAD_LO)),
++	    rd(v_mali + MALI_JS_REG(1, MALI_JS_STATUS)),
++	    rd(v_mali + MALI_JS_REG(1, MALI_JS_HEAD_HI)),
++	    rd(v_mali + MALI_JS_REG(1, MALI_JS_HEAD_LO)),
++	    isr_slot_err[0], isr_slot_err[1], isr_mmu_fault_st,
++	    rd(v_mali + MALI_JOB_IRQ_RAWSTAT), rd(v_mali + MALI_JOB_IRQ_MASK),
++	    rd(v_mali + MALI_AS0_FAULTSTATUS),
++	    rd(v_mali + MALI_AS0_FAULTADDR_HI),
++	    rd(v_mali + MALI_AS0_FAULTADDR_LO));
++	say("%s", rmx_gpu_cache[5]);
++
++	(void)mali_soft_reset();
++	(void)mali_power_all_domains(NULL, NULL, NULL);
++	lck_mtx_lock(&mali_mmu_lock);
++	(void)mali_as0_load_locked();
++	mali_as0_flush_pt_locked(0ULL, (1ULL << 48));
++	lck_mtx_unlock(&mali_mmu_lock);
++
++	__atomic_store_n(&slot_pending_fence[0], 0ULL, __ATOMIC_SEQ_CST);
++	__atomic_store_n(&slot_pending_fence[1], 0ULL, __ATOMIC_SEQ_CST);
++	__atomic_store_n(&mali_needs_reset, false, __ATOMIC_SEQ_CST);
++	mali_enable_irqs();
++	gic_v3_spi_unmask(MALI_SPI_INTID);
++	wr(v_mali + MALI_GPU_COMMAND, MALI_CMD_CYCLE_COUNT_START);
++	thread_wakeup((event_t)&mali_wait_event);
++	return true;
++}
++
++void
++hakios_mali_caches_clean_inv(void)
++{
++	if (!mali_is_ready) {
++		return;
++	}
++	lck_mtx_lock(&mali_cache_lock);
++	__atomic_store_n(&isr_gpu_seen, 0U, __ATOMIC_SEQ_CST);
++	wr(v_mali + MALI_GPU_IRQ_CLEAR, MALI_IRQ_CLEAN_CACHES_DONE);
++	wr(v_mali + MALI_GPU_COMMAND, MALI_CMD_CLEAN_INV_CACHES);
++	for (uint32_t i = 0; i < 2000U; i++) {
++		if ((__atomic_load_n(&isr_gpu_seen, __ATOMIC_SEQ_CST) & MALI_IRQ_CLEAN_CACHES_DONE) != 0 ||
++		    (rd(v_mali + MALI_GPU_IRQ_RAWSTAT) & MALI_IRQ_CLEAN_CACHES_DONE) != 0) {
++			wr(v_mali + MALI_GPU_IRQ_CLEAR, MALI_IRQ_CLEAN_CACHES_DONE);
++			break;
++		}
++		spin_us(10U);
++	}
++	lck_mtx_unlock(&mali_cache_lock);
++}
++
++bool
++hakios_mali_ready(void)
++{
++	return mali_is_ready;
++}
++
++bool
++hakios_mali_parameter(uint32_t which, uint64_t *value)
++{
++	if (!mali_is_ready || value == NULL || which >= 41U) {
++		return false;
++	}
++	*value = mali_params[which];
++	return true;
++}
++
++uint64_t
++hakios_mali_last64(void)
++{
++	return __atomic_load_n(&mali_next_fence, __ATOMIC_SEQ_CST);
++}
++
++bool
++hakios_mali_done64(uint64_t fence)
++{
++	if (fence == 0ULL) {
++		return true;
++	}
++	uint64_t p0 = __atomic_load_n(&slot_pending_fence[0], __ATOMIC_SEQ_CST);
++	uint64_t p1 = __atomic_load_n(&slot_pending_fence[1], __ATOMIC_SEQ_CST);
++
++	return (p0 == 0ULL || p0 > fence) && (p1 == 0ULL || p1 > fence);
++}
++
++static bool
++mali_wait_slot_idle_locked(uint32_t slot, uint64_t timeout_ms)
++{
++	uint64_t at, deadline;
++
++	nanoseconds_to_absolutetime(timeout_ms * 1000000ULL, &at);
++	deadline = mach_absolute_time() + at;
++	for (;;) {
++		if (__atomic_load_n(&slot_pending_fence[slot], __ATOMIC_SEQ_CST) == 0ULL &&
++		    rd(v_mali + MALI_JS_REG(slot, MALI_JS_STATUS)) == 0U) {
++			return true;
++		}
++		if (mach_absolute_time() >= deadline) {
++			return false;
++		}
++		assert_wait_deadline((event_t)&mali_wait_event, THREAD_UNINT, deadline);
++		if (__atomic_load_n(&slot_pending_fence[slot], __ATOMIC_SEQ_CST) == 0ULL) {
++			clear_wait(current_thread(), THREAD_AWAKENED);
++			if (rd(v_mali + MALI_JS_REG(slot, MALI_JS_STATUS)) == 0U) {
++				return true;
++			}
++		} else {
++			(void)thread_block(THREAD_CONTINUE_NULL);
++		}
++	}
++}
++
++uint64_t
++hakios_mali_submit(uint64_t jc, uint32_t requirements, bool *out_fault)
++{
++	uint32_t slot = (requirements & 1U) ? 0U : 1U;
++	lck_mtx_t *lk = slot == 0U ? &mali_slot_lock0 : &mali_slot_lock1;
++	uint64_t seq;
++
++	if (out_fault != NULL) {
++		*out_fault = false;
++	}
++	if (!mali_is_ready || jc == 0ULL) {
++		return 0ULL;
++	}
++
++	lck_mtx_lock(lk);
++	if (__atomic_load_n(&mali_needs_reset, __ATOMIC_SEQ_CST)) {
++		(void)mali_recover_hw("prior fault");
++	}
++	if (!mali_wait_slot_idle_locked(slot, 500U)) {
++		(void)mali_recover_hw("slot busy");
++		lck_mtx_unlock(lk);
++		if (out_fault != NULL) {
++			*out_fault = true;
++		}
++		return 0ULL;
++	}
++
++	__atomic_fetch_add(&mali_sub_cnt[slot], 1U, __ATOMIC_SEQ_CST);
++	__atomic_store_n(&boot_job_seen[slot], 0U, __ATOMIC_SEQ_CST);
++	seq = __atomic_add_fetch(&mali_next_fence, 1ULL, __ATOMIC_SEQ_CST);
++	__atomic_store_n(&slot_pending_fence[slot], seq, __ATOMIC_SEQ_CST);
++	wr(v_mali + MALI_JOB_IRQ_CLEAR, BIT32(slot) | BIT32(slot + 16U));
++
++	wr(v_mali + MALI_JS_REG(slot, MALI_JS_HEAD_NEXT_LO), (uint32_t)(jc & 0xFFFFFFFFULL));
++	wr(v_mali + MALI_JS_REG(slot, MALI_JS_HEAD_NEXT_HI), (uint32_t)(jc >> 32));
++	wr(v_mali + MALI_JS_REG(slot, MALI_JS_AFFINITY_NEXT_LO), 0x1U);
++	wr(v_mali + MALI_JS_REG(slot, MALI_JS_AFFINITY_NEXT_HI), 0U);
++	wr(v_mali + MALI_JS_REG(slot, MALI_JS_CONFIG_NEXT), MALI_JS_CFG_FLAGS);
++	wr(v_mali + MALI_JS_REG(slot, MALI_JS_COMMAND_NEXT), MALI_JS_CMD_START);
++	lck_mtx_unlock(lk);
++	return seq;
++}
++
++static uint64_t mali_l2_flushed_fence = 0ULL;
++
++static void
++mali_flush_l2_for_fence(uint64_t fence)
++{
++	if (fence <= __atomic_load_n(&mali_l2_flushed_fence, __ATOMIC_SEQ_CST)) {
++		return;
++	}
++	hakios_mali_caches_clean_inv();
++	uint64_t prev = __atomic_load_n(&mali_l2_flushed_fence, __ATOMIC_SEQ_CST);
++	while (fence > prev &&
++	    !__atomic_compare_exchange_n(&mali_l2_flushed_fence, &prev, fence,
++	    false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
++	}
++}
++
++static bool
++mali_wait_fence_internal(uint64_t fence, uint64_t timeout_ms, bool flush_l2)
++{
++	uint64_t at, deadline;
++
++	if (!mali_is_ready) {
++		return false;
++	}
++	if (fence == 0ULL) {
++		return true;
++	}
++	if (timeout_ms == 0ULL) {
++		if (!hakios_mali_done64(fence) || __atomic_load_n(&mali_needs_reset, __ATOMIC_SEQ_CST)) {
++			return false;
++		}
++		if (flush_l2) {
++			mali_flush_l2_for_fence(fence);
++		}
++		return true;
++	}
++
++	nanoseconds_to_absolutetime(timeout_ms * 1000000ULL, &at);
++	deadline = mach_absolute_time() + at;
++	for (;;) {
++		if (hakios_mali_done64(fence)) {
++			break;
++		}
++		if (mach_absolute_time() >= deadline) {
++			(void)mali_recover_hw("wait timeout");
++			return false;
++		}
++		assert_wait_deadline((event_t)&mali_wait_event, THREAD_UNINT, deadline);
++		if (hakios_mali_done64(fence)) {
++			clear_wait(current_thread(), THREAD_AWAKENED);
++			break;
++		}
++		if (thread_block(THREAD_CONTINUE_NULL) == THREAD_TIMED_OUT &&
++		    !hakios_mali_done64(fence)) {
++			(void)mali_recover_hw("wait timeout");
++			return false;
++		}
++	}
++
++	if (__atomic_load_n(&mali_needs_reset, __ATOMIC_SEQ_CST)) {
++		(void)mali_recover_hw("job/mmu fault");
++		return false;
++	}
++	if (flush_l2) {
++		mali_flush_l2_for_fence(fence);
++	}
++	return true;
++}
++
++bool
++hakios_mali_wait_fence(uint64_t fence, uint64_t timeout_ms)
++{
++	return mali_wait_fence_internal(fence, timeout_ms, true);
++}
++
++bool
++hakios_mali_wait_fence_gpu(uint64_t fence, uint64_t timeout_ms)
++{
++	return mali_wait_fence_internal(fence, timeout_ms, false);
++}
++
++void
++hakios_mali_stop(void)
++{
++	if (!mali_is_ready) {
++		return;
++	}
++	mali_is_ready = false;
++	if (mali_irq_attached) {
++		gic_v3_spi_detach(MALI_SPI_INTID);
++		mali_irq_attached = false;
++	}
++	if (v_mali != 0) {
++		(void)mali_soft_reset();
++	}
++}
++
++/* ---- Stage B boot self-test ---- */
++
++static void
++mali_fill_desc(volatile uint32_t *w, uint32_t job_type, uint16_t index,
++    uint64_t wv_addr, uint32_t wv_type, uint64_t wv_imm)
++{
++	for (uint32_t i = 0; i < 16U; i++) {
++		w[i] = 0U;
++	}
++	w[4] = ((uint32_t)index << 16) | ((job_type << 1) | 1U);
++	if (job_type == MALI_JOB_TYPE_WRITE_VALUE) {
++		w[8] = (uint32_t)(wv_addr & 0xFFFFFFFFULL);
++		w[9] = (uint32_t)(wv_addr >> 32);
++		w[10] = wv_type;
++		w[12] = (uint32_t)(wv_imm & 0xFFFFFFFFULL);
++		w[13] = (uint32_t)(wv_imm >> 32);
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++static bool
++rmx_gpu_stageb_init(void)
++{
++	struct mali_dma_page desc = { 0 }, target = { 0 };
++	bool as0_ok;
++
++	lck_mtx_lock(&mali_mmu_lock);
++	if (!mali_alloc_pt_4k(&mali_pgd_wc, &mali_pgd_pa)) {
++		lck_mtx_unlock(&mali_mmu_lock);
++		return false;
++	}
++	as0_ok = mali_as0_load_locked();
++	lck_mtx_unlock(&mali_mmu_lock);
++
++	if (!as0_ok || !rmx_gpu_setup_irq() ||
++	    !mali_alloc_dma_page(&desc, "desc") ||
++	    !mali_alloc_dma_page(&target, "target")) {
++		(void)snprintf(rmx_gpu_cache[3], sizeof(rmx_gpu_cache[3]),
++		    "rmx3511-gpu: cached stageB FAIL as0=%u\n", (unsigned)as0_ok);
++		return false;
++	}
++
++	for (uint64_t off = 0; off < PAGE_SIZE; off += 0x1000ULL) {
++		if (!mali_map_4k_internal(MALI_TEST_DESC_VA + off, desc.pa + off, HAKIOS_MALI_MAP_NC) ||
++		    !mali_map_4k_internal(MALI_TEST_TARGET_VA + off, target.pa + off,
++		        HAKIOS_MALI_MAP_NC | HAKIOS_MALI_MAP_NOEXEC)) {
++			return false;
++		}
++	}
++	hakios_mali_mapped();
++	mali_is_ready = true;
++
++	volatile uint32_t *d_null = (volatile uint32_t *)(desc.wc + 0x00U);
++	volatile uint32_t *d_t1 = (volatile uint32_t *)(desc.wc + 0x80U);   /* desc+0x80 -> tgt+0x40 */
++	volatile uint32_t *d_t2 = (volatile uint32_t *)(desc.wc + 0x100U);  /* desc+0x100 -> tgt+0x00 */
++	volatile uint32_t *d_t3 = (volatile uint32_t *)(desc.wc + 0x40U);   /* desc+0x40 -> tgt+0x40 */
++	volatile uint32_t *d_t4 = (volatile uint32_t *)(desc.wc + 0x180U);  /* desc+0x180 -> tgt+0x80 */
++	volatile uint64_t *t_00 = (volatile uint64_t *)(target.wc + 0x00U);
++	volatile uint64_t *t_40 = (volatile uint64_t *)(target.wc + 0x40U);
++	volatile uint64_t *t_80 = (volatile uint64_t *)(target.wc + 0x80U);
++	bool fault = false;
++
++	mali_fill_desc(d_null, MALI_JOB_TYPE_NULL, 1U, 0ULL, 0U, 0ULL);
++	uint64_t f1 = hakios_mali_submit(MALI_TEST_DESC_VA, 0U, &fault);
++	bool ok1 = f1 != 0 && hakios_mali_wait_fence(f1, 100U);
++	uint32_t null_exc = d_null[0];
++
++	/* T1: control (desc+0x80 -> tgt+0x40), BEFORE any fault/reset */
++	*t_40 = 0x1122334455667788ULL;
++	mali_fill_desc(d_t1, MALI_JOB_TYPE_WRITE_VALUE, 2U, MALI_TEST_TARGET_VA + 0x40ULL,
++	    MALI_WV_TYPE_SYSTEM_TIMESTAMP, 0ULL);
++	uint64_t f2 = hakios_mali_submit(MALI_TEST_DESC_VA + 0x80ULL, 0U, &fault);
++	bool ok2 = f2 != 0 && hakios_mali_wait_fence(f2, 100U);
++	uint64_t t1_val = *t_40;
++
++	/* T2: desc+0x100 -> tgt+0x00 */
++	*t_00 = 0xDEADBEEFCAFEBABEULL;
++	mali_fill_desc(d_t2, MALI_JOB_TYPE_WRITE_VALUE, 3U, MALI_TEST_TARGET_VA,
++	    MALI_WV_TYPE_SYSTEM_TIMESTAMP, 0ULL);
++	uint64_t f3 = hakios_mali_submit(MALI_TEST_DESC_VA + 0x100ULL, 0U, &fault);
++	bool ok3 = f3 != 0 && hakios_mali_wait_fence(f3, 100U);
++
++	/* T3: desc+0x40 -> tgt+0x40 */
++	*t_40 = 0x2233445566778899ULL;
++	mali_fill_desc(d_t3, MALI_JOB_TYPE_WRITE_VALUE, 4U, MALI_TEST_TARGET_VA + 0x40ULL,
++	    MALI_WV_TYPE_SYSTEM_TIMESTAMP, 0ULL);
++	uint64_t f4 = hakios_mali_submit(MALI_TEST_DESC_VA + 0x40ULL, 0U, &fault);
++	bool ok4 = f4 != 0 && hakios_mali_wait_fence(f4, 100U);
++
++	/* T4: desc+0x180 -> tgt+0x80 */
++	*t_80 = 0x33445566778899AAULL;
++	mali_fill_desc(d_t4, MALI_JOB_TYPE_WRITE_VALUE, 5U, MALI_TEST_TARGET_VA + 0x80ULL,
++	    MALI_WV_TYPE_SYSTEM_TIMESTAMP, 0ULL);
++	uint64_t f5 = hakios_mali_submit(MALI_TEST_DESC_VA + 0x180ULL, 0U, &fault);
++	bool ok5 = f5 != 0 && hakios_mali_wait_fence(f5, 100U);
++
++	rmx_gpu_cache[5][0] = '\0'; /* only retain post-stageB faults */
++	(void)snprintf(rmx_gpu_cache[3], sizeof(rmx_gpu_cache[3]),
++	    "rmx3511-gpu: cached stageB AS0=active SPI92=%u NULL=%u(0x%x) T1=%u(0x%llx) T2=%u(0x%x) T3=%u(0x%x) T4=%u(0x%x) MMU=0x%x\n",
++	    __atomic_load_n(&isr_irq_count, __ATOMIC_SEQ_CST), (unsigned)ok1, null_exc,
++	    (unsigned)ok2, t1_val, (unsigned)ok3, d_t2[0], (unsigned)ok4, d_t3[0], (unsigned)ok5, d_t4[0],
++	    __atomic_load_n(&isr_mmu_seen, __ATOMIC_SEQ_CST));
++	say("%s", rmx_gpu_cache[3]);
++	return true;
++}
++
++
++static void
++rmx_dpu_probe_readonly(void)
++{
++    __typeof__(v_mali) v_dpu = 0;
++    if (!map_block(&v_dpu, 0x31000000ULL, 0x1000U, "dpu")) {
++        (void)snprintf(rmx_gpu_cache[6], sizeof(rmx_gpu_cache[6]), "rmx3511-dpu: map_block 0x31000000 failed\n");
++        return;
++    }
++    (void)snprintf(rmx_gpu_cache[6], sizeof(rmx_gpu_cache[6]),
++        "rmx3511-dpu: ver=0x%08x ctrl=0x%08x cfg0=0x%08x cfg1=0x%08x sec=0x%08x panel=0x%08x blend=0x%08x sts0=0x%08x dpi=0x%08x ht=0x%08x vt=0x%08x mmu=0x%08x ie=0x%08x raw=0x%08x\n",
++        rd(v_dpu + 0x00U), rd(v_dpu + 0x04U), rd(v_dpu + 0x08U), rd(v_dpu + 0x0CU),
++        rd(v_dpu + 0x14U), rd(v_dpu + 0x20U), rd(v_dpu + 0x24U), rd(v_dpu + 0x360U),
++        rd(v_dpu + 0x1F0U), rd(v_dpu + 0x1F4U), rd(v_dpu + 0x1F8U), rd(v_dpu + 0x804U),
++        rd(v_dpu + 0x1E0U), rd(v_dpu + 0x1ECU));
++    int r = snprintf(rmx_gpu_cache[7], sizeof(rmx_gpu_cache[7]), "rmx3511-dpu: layers");
++    size_t off = (r > 0 && (size_t)r < sizeof(rmx_gpu_cache[7])) ? (size_t)r : 0U;
++    for (uint32_t i = 0; i < 8U && off + 4U < sizeof(rmx_gpu_cache[7]); i++) {
++        uint32_t base = i * 0x30U;
++        uint32_t addr = rd(v_dpu + 0x30U + base);
++        uint32_t ctrl = rd(v_dpu + 0x40U + base);
++        if ((ctrl & 1U) != 0U || addr != 0U) {
++            uint32_t sz = rd(v_dpu + 0x44U + base);
++            uint32_t pitch = rd(v_dpu + 0x48U + base);
++            uint32_t pos = rd(v_dpu + 0x4CU + base);
++            int n = snprintf(rmx_gpu_cache[7] + off, sizeof(rmx_gpu_cache[7]) - off,
++                " L%u[a=0x%08x c=0x%08x s=0x%08x p=%u xy=0x%08x]", i, addr, ctrl, sz, pitch, pos);
++            if (n > 0) {
++                size_t rem = sizeof(rmx_gpu_cache[7]) - off;
++                off += ((size_t)n < rem) ? (size_t)n : (rem - 1U);
++            }
++        }
++    }
++    if (off + 2U > sizeof(rmx_gpu_cache[7])) {
++        off = sizeof(rmx_gpu_cache[7]) - 2U;
++    }
++    (void)snprintf(rmx_gpu_cache[7] + off, sizeof(rmx_gpu_cache[7]) - off, "\n");
++    say("%s", rmx_gpu_cache[6]);
++    say("%s", rmx_gpu_cache[7]);
++}
++
++void
++hakios_rmx3511_gpu_init(void)
++{
++	int32_t probe = 1;
++
++	if (!rmx3511_board_active()) {
++		return;
++	}
++	(void)PE_parse_boot_argn("mali_probe", &probe, sizeof(probe));
++	if (probe == 0) {
++		say("rmx3511-gpu: skipped (mali_probe=0)\n");
++		return;
++	}
++
++	if (!map_block(&v_pmu, PMU_APB_PA, PMU_APB_SIZE, "pmu_apb") ||
++	    !map_block(&v_aon, AON_APB_PA, AON_APB_SIZE, "aon_apb") ||
++	    !map_block(&v_gpu_apb, GPU_APB_PA, GPU_APB_SIZE, "gpu_apb") ||
++	    !map_block(&v_gpu_dvfs, GPU_DVFS_PA, GPU_DVFS_SIZE, "gpu_dvfs") ||
++	    !map_block(&v_mali, MALI_PA, MALI_SIZE, "mali")) {
++		return;
++	}
++
++	if (!rmx_gpu_power_on()) {
++		return;
++	}
++	rmx_gpu_clock_on();
++	(void)snprintf(rmx_gpu_cache[6], sizeof(rmx_gpu_cache[6]),
++	    "rmx3511-dvfs: hold=0x%x sw=0x%x byp=0x%x cgm=0x%x st=0x%x idx=0x%x upd_st=0x%x type=0x%x\n",
++	    rd(v_gpu_dvfs + GPU_DVFS_HOLD_CTRL), rd(v_gpu_dvfs + GPU_DVFS_SW_CTRL),
++	    rd(v_gpu_dvfs + GPU_DVFS_FREQ_UPD_BYP), rd(v_gpu_dvfs + GPU_DVFS_CGM_CFG_DBG),
++	    rd(v_gpu_dvfs + GPU_DVFS_STATE_DBG), rd(v_gpu_dvfs + GPU_DVFS_INDEX_CFG),
++	    rd(v_gpu_dvfs + GPU_DVFS_FREQ_UPD_STATE), rd(v_gpu_dvfs + GPU_DVFS_FREQ_UPD_TYPE_CFG));
++	{
++		vm_offset_t v_cpu = ml_io_map((vm_offset_t)CPUDVFS_PA, CPUDVFS_SIZE);
++		uint16_t vcpu = 0;
++		(void)gpu_adi_read16(0x1844U, &vcpu);
++		(void)snprintf(rmx_gpu_cache[7], sizeof(rmx_gpu_cache[7]),
++		    "rmx3511-clk: vgpu=0x%x->0x%x vcpu=0x%x vdbg=0x%x map2=0x%x lit2=0x%x big1=0x%x\n",
++		    g_vgpu_before, g_vgpu_after, vcpu, rd(v_gpu_dvfs + GPU_DVFS_VOLT_DBG),
++		    rd(v_gpu_dvfs + 0x50U), v_cpu ? rd(v_cpu + 0x68U) : 0U, v_cpu ? rd(v_cpu + 0xA4U) : 0U);
++		{
++			vm_offset_t v_top = ml_io_map((vm_offset_t)0x64014000ULL, 0x1000U);
++			uint64_t frq = 0, t0 = 0, t1 = 0, n = 2000000ULL;
++			uint32_t mpidr = (uint32_t)((__builtin_arm_rsr64("MPIDR_EL1") >> 8) & 0xffU);
++			__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frq));
++			__asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(t0));
++			__asm__ volatile("1: subs %0, %0, #1\n b.ne 1b\n" : "+r"(n) :: "cc");
++			__asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(t1));
++			uint32_t mhz = (t1 > t0 && frq > 0) ? (uint32_t)((2000000ULL * frq) / ((t1 - t0) * 1000000ULL)) : 0U;
++			(void)snprintf(rmx_gpu_cache[8], sizeof(rmx_gpu_cache[8]),
++			    "rmx3511-cpu: cgm0=0x%x cgm2=0x%x st=0x%x/0x%x work=%u/%u mpll=0x%x/0x%x top=0x%x/0x%x core%u~%uMHz\n",
++			    v_cpu ? rd(v_cpu + 0x38U) : 0U, v_cpu ? rd(v_cpu + 0x40U) : 0U,
++			    v_cpu ? rd(v_cpu + 0x44U) : 0U, v_cpu ? rd(v_cpu + 0x4CU) : 0U,
++			    v_cpu ? rd(v_cpu + 0x214U) : 0U, v_cpu ? rd(v_cpu + 0x224U) : 0U,
++			    v_cpu ? rd(v_cpu + 0x2A0U) : 0U, v_cpu ? rd(v_cpu + 0x2D0U) : 0U,
++			    v_top ? rd(v_top + 0x120U) : 0U, v_top ? rd(v_top + 0x150U) : 0U,
++			    mpidr, mhz);
++		}
++	}
++	say("%s", rmx_gpu_cache[6]);
++	if (rmx_mali_probe()) {
++		if (rmx_gpu_stageb_init()) {
++			HakiosGPUStart();
++		}
++	}
++}
+diff --git a/bsd/dev/board/rmx3511_input.c b/bsd/dev/board/rmx3511_input.c
+new file mode 100644
+index 0000000..6a32d26
+--- /dev/null
++++ b/bsd/dev/board/rmx3511_input.c
+@@ -0,0 +1,1135 @@
++/*
++ * Realme C35 (RMX3511 / Unisoc T616 ums9230) hardware input driver:
++ *   1. Physical buttons (Power, Volume Up via PMIC sc2730 EIC on ADI;
++ *      Volume Down via AP GPIO bank 7) -> /dev/hakios-touch
++ *   2. Novatek NT36672C touchscreen on SPI3 (0x20150000) -> /dev/hakios-touch
++ *
++ * Strictly gated at runtime on /chosen/darwin-board == "rmx3511" so other
++ * boards remain untouched. Zero interrupt handlers: one 8 ms polling thread
++ * handles both 62.5 Hz button debounce and 125 Hz touch acquisition, with clean
++ * shutdown in hakios_rmx3511_input_quiesce().
++ */
++
++#include <kern/clock.h>
++#include <kern/kalloc.h>
++#include <kern/thread.h>
++#include <libkern/libkern.h>
++#include <mach/mach_types.h>
++#include <machine/machine_routines.h>
++#include <pexpert/device_tree.h>
++#include <pexpert/pexpert.h>
++#include <sys/board/input.h>
++#include <sys/fcntl.h>
++#include <sys/namei.h>
++#include <sys/systm.h>
++#include <sys/uio.h>
++#include <sys/vnode.h>
++
++#include "kernel.h"
++#include "log.h"
++
++static bool rmx_leaving;
++static bool rmx_busy;
++static bool rmx_started;
++
++HAKIOS_DEFINE_SAY(!__atomic_load_n(&rmx_leaving, __ATOMIC_SEQ_CST) && ml_get_interrupts_enabled())
++
++#define HAKIOS_MMIO_SYNC
++#include "mmio.h"
++#include "time.h"
++
++static inline void
++wr8(vm_offset_t address, uint8_t value)
++{
++	*(volatile uint8_t *)address = value;
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++static inline uint8_t
++rd8(vm_offset_t address)
++{
++	return *(volatile uint8_t *)address;
++}
++
++static void
++rmx_wait_ms(uint32_t ms)
++{
++	hakios_wait_ms(ms, __atomic_load_n(&rmx_leaving, __ATOMIC_SEQ_CST));
++}
++
++/* ---- Register definitions (verified from ums9230 DTS and Linux drivers) ---- */
++
++#define BIT32(n)                (1U << (n))
++
++/* AP GPIO (0x641B0000, stride 0x80 per 16-pin bank) */
++#define AP_GPIO_PA              0x641B0000ULL
++#define AP_GPIO_SIZE            0x10000U
++#define GPIO_BANK_OFF(pin)      (((uint32_t)(pin) >> 4) * 0x80U)
++#define GPIO_BIT(pin)           (1U << ((uint32_t)(pin) & 15U))
++#define GPIO_DATA               0x00U
++#define GPIO_DMSK               0x04U
++#define GPIO_DIR                0x08U
++#define GPIO_INEN               0x28U
++
++#define PIN_VOLDOWN_0           0x7cU   /* 124: bank 7 bit 12, active LOW */
++#define PIN_VOLDOWN_1           0x7dU   /* 125: bank 7 bit 13, active LOW */
++#define PIN_TOUCH_RST           0x92U   /* 146: bank 9 bit 2, active LOW reset */
++
++/* ADI master + SC2730 PMIC EIC */
++#define ADI_PA                  0x64200000ULL
++#define ADI_SIZE                0x1000U
++#define ADI_RD_CMD              0x28U
++#define ADI_RD_DATA             0x2CU
++#define ADI_ARM_FIFO_STS        0x30U
++#define ADI_RD_BUSY             BIT32(31)
++#define ADI_FIFO_EMPTY          BIT32(10)
++#define ADI_FIFO_FULL           BIT32(11)
++
++#define ADI_SLAVE_PA            0x64220000ULL
++#define ADI_SLAVE_SIZE          0x2000U
++#define SC2730_MODULE_EN_OFF    0x1808U
++#define PMIC_EIC_DATA_OFF       0x0280U
++#define PMIC_EIC_DMSK_OFF       0x0284U
++#define PMIC_EIC_PWR_BIT        BIT32(1) /* active LOW */
++#define PMIC_EIC_VOLUP_BIT      BIT32(4) /* active HIGH */
++
++/* AP EIC async (touch INT pin 0x10 = 16 -> bank 2 = 0x641000a0, bit 0) */
++#define EIC_ASYNC_PAGE_PA       0x64100000ULL
++#define EIC_ASYNC_OFF           0x00a0U
++#define EIC_ASYNC_INTIE         0x00U
++#define EIC_ASYNC_INTRAW        0x04U
++#define EIC_ASYNC_INTMSK        0x08U
++#define EIC_ASYNC_INTCLR        0x0cU
++#define EIC_ASYNC_INTMODE       0x10U
++#define EIC_ASYNC_INTBOTH       0x14U
++#define EIC_ASYNC_INTPOL        0x18U
++#define EIC_ASYNC_DATA          0x1cU
++
++/* AP APB / CLK / SPI3 (spi@20150000) */
++#define AP_APB_PA               0x20000000ULL
++#define AP_APB_SIZE             0x2000U
++#define AP_APB_SET_OFF          0x1000U
++#define AP_APB_SPI3_EB          BIT32(8)
++#define AP_APB_SPI3_LFIN_EB     BIT32(21)
++
++#define AP_CLK_PA               0x20010000ULL
++#define AP_CLK_SIZE             0x1000U
++#define AP_CLK_SPI3_OFF         0x58U
++#define AP_CLK_SRC_192M         0x3U
++
++#define SPI3_PA                 0x20150000ULL
++#define SPI3_SIZE               0x1000U
++#define SPI_TXD                 0x00U
++#define SPI_CLKD                0x04U
++#define SPI_CTL0                0x08U
++#define SPI_CTL1                0x0cU
++#define SPI_CTL2                0x10U
++#define SPI_CTL3                0x14U
++#define SPI_CTL5                0x1cU
++#define SPI_INT_EN              0x20U
++#define SPI_INT_CLR             0x24U
++#define SPI_INT_RAW             0x28U
++#define SPI_STS2                0x34U
++#define SPI_CTL6                0x40U
++#define SPI_FIFO_RST            0x48U
++#define SPI_CTL7                0x4cU
++#define SPI_CTL8                0x54U
++#define SPI_CTL9                0x58U
++#define SPI_CTL10               0x5cU
++#define SPI_CTL11               0x60U
++
++#define SPI_CHNL_LEN_SHIFT      2U
++#define SPI_CHNL_LEN_MASK       (0x1fU << SPI_CHNL_LEN_SHIFT)
++#define SPI_CSN_MASK            (0xfU << 8)
++#define SPI_CS0_BIT             BIT32(8)
++#define SPI_NG_TX               BIT32(1)
++#define SPI_RX_MODE             BIT32(12)
++#define SPI_TX_MODE             BIT32(13)
++#define SPI_RTX_MD_MASK         (0x3U << 12)
++#define SPI_DO_STAY_MASK        (0x3U << 14)
++#define SPI_TX_END_IRQ          BIT32(8)
++#define SPI_RX_END_IRQ          BIT32(9)
++#define SPI_TX_BUSY             BIT32(8)
++#define SPI_ALL_INT_CLR         0x33fU
++#define SPI_FIFO_BURST          32U
++
++/* Novatek NT36672C constants (from nt36xxx.h / nt36xxx_mem_map.h / live_c35.dts) */
++#define NVT_CHIP_VER_TRIM_ADDR  0x3F004U
++#define NVT_CHIP_VER_OLD_ADDR   0x1F64EU
++#define NVT_ENG_RST_ADDR        0x7FFF80U
++#define NVT_SWRST_N8_ADDR       0x3F0FEU
++#define NVT_HOST_CMD_OFF        0x50U
++#define NVT_HANDSHAKE_OFF       0x51U
++#define NVT_RESET_COMPLETE_OFF  0x60U
++#define NVT_FWINFO_OFF          0x78U
++#define NVT_RESET_STATE_INIT    0xA0U
++
++/* NT36675_memory_map (used for ID {0x0C, *, *, 0x72, 0x66, 0x03}) */
++#define NVT_EVENT_BUF_ADDR      0x22D00U
++#define NVT_BOOT_RDY_ADDR       0x3F10DU
++#define NVT_ILM_LENGTH_ADDR     0x3F118U
++#define NVT_DLM_LENGTH_ADDR     0x3F130U
++#define NVT_ILM_DES_ADDR        0x3F128U
++#define NVT_DLM_DES_ADDR        0x3F12CU
++#define NVT_G_ILM_CSUM_ADDR     0x3F100U
++#define NVT_G_DLM_CSUM_ADDR     0x3F104U
++#define NVT_R_ILM_CSUM_ADDR     0x3F120U
++#define NVT_BLD_CRC_EN_ADDR     0x3F30EU
++
++#define NVT_SCREEN_W            1080U
++#define NVT_SCREEN_H            2408U
++#define NVT_MAX_FINGERS         10U
++#define NVT_POINT_BYTES         64U
++#define NVT_SRAM_XFER_LEN       4096U
++#define NVT_FW_MAX_BYTES        (512U * 1024U)
++#define NVT_MAX_PARTITIONS      16U
++
++/* ---- Mapped blocks ---- */
++static vm_offset_t v_gpio, v_adi, v_adi_slave, v_eic_async;
++static vm_offset_t v_apb, v_clk, v_spi3;
++
++static bool btn_enabled;
++static bool touch_enabled;
++static bool touch_ready;
++
++static bool
++map_block(vm_offset_t *out, uint64_t pa, vm_size_t sz, const char *name)
++{
++	vm_offset_t va = ml_io_map((vm_offset_t)pa, sz);
++
++	if (va == 0) {
++		say("rmx3511-input: ml_io_map failed for %s (0x%llx)\n", name, pa);
++		return false;
++	}
++	*out = va;
++	return true;
++}
++
++static bool
++rmx3511_board_active(void)
++{
++	DTEntry entry = NULL;
++	const void *prop = NULL;
++	unsigned int len = 0;
++
++	if (SecureDTLookupEntry(NULL, "/chosen", &entry) != kSuccess) {
++		return false;
++	}
++	if (SecureDTGetProperty(entry, "darwin-board", &prop, &len) != kSuccess) {
++		return false;
++	}
++	return len >= 7 && memcmp(prop, "rmx3511", 7) == 0;
++}
++
++/* ---- ADI (sc2730 PMIC) helpers ---- */
++
++static int
++adi_wait_fifo_empty(void)
++{
++	for (uint32_t i = 0; i < 50000U; i++) {
++		if (rd(v_adi + ADI_ARM_FIFO_STS) & ADI_FIFO_EMPTY) {
++			return 0;
++		}
++		spin_us(1);
++	}
++	return -1;
++}
++
++static int
++adi_wait_fifo_not_full(void)
++{
++	for (uint32_t i = 0; i < 50000U; i++) {
++		if (!(rd(v_adi + ADI_ARM_FIFO_STS) & ADI_FIFO_FULL)) {
++			return 0;
++		}
++		spin_us(1);
++	}
++	return -1;
++}
++
++static int
++adi_read16(uint32_t reg_off, uint16_t *out)
++{
++	uint32_t paddr = (uint32_t)(ADI_SLAVE_PA + reg_off);
++	uint32_t expect_tag = (paddr & 0x1ffffU) >> 2;
++
++	if (adi_wait_fifo_empty() != 0) {
++		return -1;
++	}
++	wr(v_adi + ADI_RD_CMD, paddr);
++	for (uint32_t i = 0; i < 50000U; i++) {
++		uint32_t val = rd(v_adi + ADI_RD_DATA);
++		if (!(val & ADI_RD_BUSY) && (((val >> 16) & 0x7fffU) == expect_tag)) {
++			*out = (uint16_t)(val & 0xffffU);
++			return 0;
++		}
++		spin_us(1);
++	}
++	return -2;
++}
++
++static int
++adi_write16(uint32_t reg_off, uint16_t val)
++{
++	if (adi_wait_fifo_not_full() != 0) {
++		return -1;
++	}
++	wr(v_adi_slave + reg_off, (uint32_t)val);
++	return adi_wait_fifo_empty();
++}
++
++/* ---- AP GPIO helpers ---- */
++
++static void
++gpio_config_input(uint32_t pin)
++{
++	vm_offset_t bank = v_gpio + GPIO_BANK_OFF(pin);
++	uint32_t bit = GPIO_BIT(pin);
++
++	wr(bank + GPIO_DMSK, rd(bank + GPIO_DMSK) | bit);
++	wr(bank + GPIO_DIR, rd(bank + GPIO_DIR) & ~bit);
++	wr(bank + GPIO_INEN, rd(bank + GPIO_INEN) | bit);
++}
++
++static void
++gpio_config_output(uint32_t pin, bool high)
++{
++	vm_offset_t bank = v_gpio + GPIO_BANK_OFF(pin);
++	uint32_t bit = GPIO_BIT(pin);
++	uint32_t data = rd(bank + GPIO_DATA);
++
++	wr(bank + GPIO_DMSK, rd(bank + GPIO_DMSK) | bit);
++	wr(bank + GPIO_DATA, high ? (data | bit) : (data & ~bit));
++	wr(bank + GPIO_DIR, rd(bank + GPIO_DIR) | bit);
++}
++
++static void
++gpio_set_level(uint32_t pin, bool high)
++{
++	vm_offset_t bank = v_gpio + GPIO_BANK_OFF(pin);
++	uint32_t bit = GPIO_BIT(pin);
++	uint32_t data = rd(bank + GPIO_DATA);
++
++	wr(bank + GPIO_DATA, high ? (data | bit) : (data & ~bit));
++}
++
++/* ---- Physical Buttons (Power, Vol+, Vol-) ---- */
++
++struct rmx_button {
++	uint32_t    code;
++	const char *name;
++	bool        reported;
++	bool        candidate;
++	uint8_t     streak;
++	bool        seen_released;
++};
++
++static struct rmx_button rmx_buttons[] = {
++	{ HAKIOS_BUTTON_LOCK,        "power", false, false, 0, false },
++	{ HAKIOS_BUTTON_VOLUME_UP,   "vol+",  false, false, 0, false },
++	{ HAKIOS_BUTTON_VOLUME_DOWN, "vol-",  false, false, 0, false },
++};
++
++static bool
++btn_probe_init(void)
++{
++	uint16_t mod_en = 0, dmsk = 0, eic_data = 0;
++	uint32_t gpio7;
++
++	gpio_config_input(PIN_VOLDOWN_0);
++	gpio_config_input(PIN_VOLDOWN_1);
++
++	if (adi_read16(SC2730_MODULE_EN_OFF, &mod_en) != 0 ||
++	    adi_read16(PMIC_EIC_DMSK_OFF, &dmsk) != 0) {
++		say("rmx3511-btn: ADI probe failed\n");
++		return false;
++	}
++	if ((dmsk & (PMIC_EIC_PWR_BIT | PMIC_EIC_VOLUP_BIT)) !=
++	    (PMIC_EIC_PWR_BIT | PMIC_EIC_VOLUP_BIT)) {
++		(void)adi_write16(PMIC_EIC_DMSK_OFF,
++		    (uint16_t)(dmsk | PMIC_EIC_PWR_BIT | PMIC_EIC_VOLUP_BIT));
++	}
++	(void)adi_read16(PMIC_EIC_DATA_OFF, &eic_data);
++	gpio7 = rd(v_gpio + GPIO_BANK_OFF(PIN_VOLDOWN_0) + GPIO_DATA);
++
++	say("rmx3511-btn: init pmic_mod=0x%04x eic_dmsk=0x%04x eic_data=0x%04x gpio7=0x%04x "
++	    "(pwr=%d vol+=%d vol-=%d)\n",
++	    mod_en, dmsk, eic_data, gpio7 & 0xffffU,
++	    !(eic_data & PMIC_EIC_PWR_BIT),
++	    !!(eic_data & PMIC_EIC_VOLUP_BIT),
++	    !((gpio7 & GPIO_BIT(PIN_VOLDOWN_0)) && (gpio7 & GPIO_BIT(PIN_VOLDOWN_1))));
++	return true;
++}
++
++static void
++btn_poll_step(void)
++{
++	uint16_t eic_data = 0;
++	uint32_t gpio7 = rd(v_gpio + GPIO_BANK_OFF(PIN_VOLDOWN_0) + GPIO_DATA);
++	bool raw[3];
++
++	if (adi_read16(PMIC_EIC_DATA_OFF, &eic_data) != 0) {
++		return;
++	}
++	raw[0] = !(eic_data & PMIC_EIC_PWR_BIT);
++	raw[1] = !!(eic_data & PMIC_EIC_VOLUP_BIT);
++	raw[2] = !(gpio7 & GPIO_BIT(PIN_VOLDOWN_0)) || !(gpio7 & GPIO_BIT(PIN_VOLDOWN_1));
++
++	for (size_t i = 0; i < sizeof(rmx_buttons) / sizeof(rmx_buttons[0]); i++) {
++		struct rmx_button *b = &rmx_buttons[i];
++		bool pressed = raw[i];
++
++		if (!pressed) {
++			b->seen_released = true;
++		}
++		if (!b->seen_released) {
++			continue;
++		}
++		if (pressed == b->candidate) {
++			if (b->streak < 255) {
++				b->streak++;
++			}
++		} else {
++			b->candidate = pressed;
++			b->streak = 1;
++		}
++		if (b->streak >= 2 && b->candidate != b->reported) {
++			b->reported = b->candidate;
++			say("rmx3511-btn: %s %s\n", b->name, b->reported ? "down" : "up");
++			if (b->reported && b->name[0] == 'p') {
++				hakios_rmx3511_gpu_dump_cached();
++			}
++			hakios_touch_post(b->reported ? HAKIOS_BUTTON_DOWN : HAKIOS_BUTTON_UP,
++			    b->code, 0, 0);
++		}
++	}
++}
++
++/* ---- Spreadtrum SPI3 PIO controller (0x20150000) ---- */
++
++static void
++spi3_init_hw(void)
++{
++	uint32_t val;
++
++	wr(v_apb + AP_APB_SET_OFF, AP_APB_SPI3_EB | AP_APB_SPI3_LFIN_EB);
++	wr(v_clk + AP_CLK_SPI3_OFF, AP_CLK_SRC_192M);
++	spin_us(10);
++
++	/* 192 MHz / (2 * (9 + 1)) = 9.6 MHz */
++	wr(v_spi3 + SPI_CLKD, 9U);
++
++	/* 8-bit transfers, Mode 0 (CPOL=0, CPHA=0 => NG_TX), CS deasserted */
++	val = (8U << SPI_CHNL_LEN_SHIFT) | SPI_NG_TX | SPI_CSN_MASK;
++	wr(v_spi3 + SPI_CTL0, val);
++	wr(v_spi3 + SPI_CTL2, rd(v_spi3 + SPI_CTL2) & ~BIT32(6)); /* DMA off */
++	wr(v_spi3 + SPI_CTL3, 0x208U);
++	wr(v_spi3 + SPI_CTL5, 9U);
++	wr(v_spi3 + SPI_CTL6, 0x208U);
++	wr(v_spi3 + SPI_CTL7, rd(v_spi3 + SPI_CTL7) & ~(BIT32(15) | (0x7U << 3)));
++	wr(v_spi3 + SPI_INT_EN, 0U);
++	wr(v_spi3 + SPI_INT_CLR, SPI_ALL_INT_CLR);
++	wr(v_spi3 + SPI_FIFO_RST, 1U);
++	wr(v_spi3 + SPI_FIFO_RST, 0U);
++}
++
++static void
++spi3_set_lengths(uint32_t tx_len, uint32_t rx_len)
++{
++	uint32_t c8 = rd(v_spi3 + SPI_CTL8) & ~0xfU;
++
++	wr(v_spi3 + SPI_CTL8, c8 | ((tx_len >> 16) & 0xfU));
++	wr(v_spi3 + SPI_CTL9, tx_len & 0xffffU);
++	if (rx_len != 0U) {
++		uint32_t c10 = rd(v_spi3 + SPI_CTL10) & ~0xfU;
++		wr(v_spi3 + SPI_CTL10, c10 | ((rx_len >> 16) & 0xfU));
++		wr(v_spi3 + SPI_CTL11, rx_len & 0xffffU);
++	}
++}
++
++static int
++spi3_wait_done(uint32_t raw_bit)
++{
++	for (uint32_t i = 0; i < 50000U; i++) {
++		if ((rd(v_spi3 + SPI_INT_RAW) & raw_bit) &&
++		    !(rd(v_spi3 + SPI_STS2) & SPI_TX_BUSY)) {
++			return 0;
++		}
++		spin_us(1);
++	}
++	return -1;
++}
++
++static int
++spi3_xfer(const uint8_t *tx, uint8_t *rx, uint32_t len)
++{
++	uint32_t pos = 0;
++	uint32_t ctl1;
++	int rc = 0;
++
++	if (len == 0U || tx == NULL) {
++		return -1;
++	}
++
++	/* Assert CS0 and configure TX (or TX+RX) mode */
++	wr(v_spi3 + SPI_CTL0, rd(v_spi3 + SPI_CTL0) & ~SPI_CS0_BIT);
++	wr(v_spi3 + SPI_FIFO_RST, 1U);
++	wr(v_spi3 + SPI_FIFO_RST, 0U);
++	wr(v_spi3 + SPI_INT_CLR, SPI_ALL_INT_CLR);
++
++	ctl1 = (rd(v_spi3 + SPI_CTL1) & ~(SPI_RTX_MD_MASK | SPI_DO_STAY_MASK)) | SPI_TX_MODE | BIT32(14);
++	if (rx != NULL) {
++		ctl1 |= SPI_RX_MODE;
++	}
++	wr(v_spi3 + SPI_CTL1, ctl1);
++
++	while (pos < len) {
++		uint32_t chunk = len - pos;
++		if (chunk > SPI_FIFO_BURST) {
++			chunk = SPI_FIFO_BURST;
++		}
++		spi3_set_lengths(chunk, rx != NULL ? chunk : 0U);
++		for (uint32_t i = 0; i < chunk; i++) {
++			wr8(v_spi3 + SPI_TXD, tx[pos + i]);
++		}
++		rc = spi3_wait_done(rx != NULL ? SPI_RX_END_IRQ : SPI_TX_END_IRQ);
++		if (rc != 0) {
++			break;
++		}
++		if (rx != NULL) {
++			for (uint32_t i = 0; i < chunk; i++) {
++				rx[pos + i] = rd8(v_spi3 + SPI_TXD);
++			}
++		}
++		wr(v_spi3 + SPI_INT_CLR, SPI_ALL_INT_CLR);
++		pos += chunk;
++	}
++
++	wr(v_spi3 + SPI_CTL1, rd(v_spi3 + SPI_CTL1) & ~SPI_RTX_MD_MASK);
++	wr(v_spi3 + SPI_CTL0, rd(v_spi3 + SPI_CTL0) | SPI_CSN_MASK);
++	return rc;
++}
++
++/* ---- Novatek NT36672C protocol helpers ---- */
++
++static uint8_t nvt_txbuf[NVT_SRAM_XFER_LEN + 2];
++static uint8_t nvt_rxbuf[256];
++
++static int
++nvt_spi_read(uint8_t *buf, uint16_t len)
++{
++	uint32_t total = (uint32_t)len + 1U; /* +1 DUMMY_BYTE */
++
++	if (total > sizeof(nvt_rxbuf) || total > sizeof(nvt_txbuf) || len < 2U) {
++		return -1;
++	}
++	memset(nvt_txbuf, 0, total);
++	nvt_txbuf[0] = (uint8_t)(buf[0] & 0x7fU);
++	for (uint32_t retry = 0; retry < 5U; retry++) {
++		if (spi3_xfer(nvt_txbuf, nvt_rxbuf, total) == 0) {
++			memcpy(buf + 1, nvt_rxbuf + 2, (size_t)(len - 1U));
++			return 0;
++		}
++	}
++	return -1;
++}
++
++static int
++nvt_spi_write(const uint8_t *buf, uint16_t len)
++{
++	if (len == 0U || len > sizeof(nvt_txbuf)) {
++		return -1;
++	}
++	memcpy(nvt_txbuf, buf, len);
++	nvt_txbuf[0] = (uint8_t)(buf[0] | 0x80U);
++	for (uint32_t retry = 0; retry < 5U; retry++) {
++		if (spi3_xfer(nvt_txbuf, NULL, len) == 0) {
++			return 0;
++		}
++	}
++	return -1;
++}
++
++static int
++nvt_set_page(uint32_t addr)
++{
++	uint8_t cmd[3] = {
++		0xffU,
++		(uint8_t)((addr >> 15) & 0xffU),
++		(uint8_t)((addr >> 7) & 0xffU),
++	};
++	return nvt_spi_write(cmd, sizeof(cmd));
++}
++
++static int
++nvt_write_addr(uint32_t addr, uint8_t data)
++{
++	uint8_t cmd[2];
++
++	if (nvt_set_page(addr) != 0) {
++		return -1;
++	}
++	cmd[0] = (uint8_t)(addr & 0x7fU);
++	cmd[1] = data;
++	return nvt_spi_write(cmd, sizeof(cmd));
++}
++
++static int
++nvt_write_u24(uint32_t addr, uint32_t val)
++{
++	uint8_t cmd[4];
++
++	if (nvt_set_page(addr) != 0) {
++		return -1;
++	}
++	cmd[0] = (uint8_t)(addr & 0x7fU);
++	cmd[1] = (uint8_t)(val & 0xffU);
++	cmd[2] = (uint8_t)((val >> 8) & 0xffU);
++	cmd[3] = (uint8_t)((val >> 16) & 0xffU);
++	return nvt_spi_write(cmd, sizeof(cmd));
++}
++
++static int
++nvt_write_u32(uint32_t addr, uint32_t val)
++{
++	uint8_t cmd[5];
++
++	if (nvt_set_page(addr) != 0) {
++		return -1;
++	}
++	cmd[0] = (uint8_t)(addr & 0x7fU);
++	cmd[1] = (uint8_t)(val & 0xffU);
++	cmd[2] = (uint8_t)((val >> 8) & 0xffU);
++	cmd[3] = (uint8_t)((val >> 16) & 0xffU);
++	cmd[4] = (uint8_t)((val >> 24) & 0xffU);
++	return nvt_spi_write(cmd, sizeof(cmd));
++}
++
++static void
++nvt_bootloader_reset(void)
++{
++	(void)nvt_write_addr(NVT_SWRST_N8_ADDR, 0x69U);
++	rmx_wait_ms(5U);
++}
++
++static bool
++nvt_check_chip_ver(uint32_t addr)
++{
++	uint8_t buf[8];
++
++	for (int retry = 0; retry < 5; retry++) {
++		nvt_bootloader_reset();
++		if (nvt_set_page(addr) != 0) {
++			rmx_wait_ms(10U);
++			continue;
++		}
++		memset(buf, 0, sizeof(buf));
++		buf[0] = (uint8_t)(addr & 0x7fU);
++		if (nvt_spi_read(buf, 7U) == 0) {
++			say("rmx3511-touch: trim(0x%05x) = %02x %02x %02x %02x %02x %02x\n",
++			    addr, buf[1], buf[2], buf[3], buf[4], buf[5], buf[6]);
++			if (buf[4] == 0x72U && buf[5] == 0x66U && buf[6] == 0x03U) {
++				say("rmx3511-touch: detected Novatek NT36672C/NT36675\n");
++				return true;
++			}
++		}
++		rmx_wait_ms(10U);
++	}
++	return false;
++}
++
++static bool
++nvt_probe_chip(void)
++{
++	spi3_init_hw();
++	gpio_config_output(PIN_TOUCH_RST, true);
++
++	gpio_set_level(PIN_TOUCH_RST, false);
++	rmx_wait_ms(1U);
++	(void)nvt_write_addr(NVT_ENG_RST_ADDR, 0x5AU);
++	rmx_wait_ms(1U);
++	gpio_set_level(PIN_TOUCH_RST, true);
++	rmx_wait_ms(10U);
++
++	if (nvt_check_chip_ver(NVT_CHIP_VER_TRIM_ADDR)) {
++		return true;
++	}
++	return nvt_check_chip_ver(NVT_CHIP_VER_OLD_ADDR);
++}
++
++/* ---- Optional rootfs firmware download (novatek_tm_fw.bin) ---- */
++
++struct nvt_bin_sec {
++	uint32_t bin_addr;
++	uint32_t sram_addr;
++	uint32_t size;
++	uint32_t crc;
++};
++
++static uint32_t
++le32_at(const uint8_t *p)
++{
++	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
++	       ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
++}
++
++static bool
++nvt_read_file(const char *path, uint8_t **out_buf, size_t *out_sz)
++{
++	vfs_context_t ctx = vfs_context_kernel();
++	struct vnode_attr va;
++	vnode_t vp = NULL;
++	uint8_t *buf;
++	off_t fsize, off = 0;
++
++	if (vnode_lookup(path, 0, &vp, ctx) != 0) {
++		return false;
++	}
++	VATTR_INIT(&va);
++	VATTR_WANTED(&va, va_data_size);
++	if (vnode_vtype(vp) != VREG || vnode_getattr(vp, &va, ctx) != 0 ||
++	    !VATTR_IS_SUPPORTED(&va, va_data_size) ||
++	    va.va_data_size == 0 || va.va_data_size > NVT_FW_MAX_BYTES) {
++		vnode_put(vp);
++		return false;
++	}
++	fsize = (off_t)va.va_data_size;
++	buf = kalloc_data((size_t)fsize, Z_WAITOK);
++	if (buf == NULL) {
++		vnode_put(vp);
++		return false;
++	}
++	while (off < fsize) {
++		int want = (int)((fsize - off > 4096) ? 4096 : (fsize - off));
++		int resid = 0;
++		if (vn_rdwr(UIO_READ, vp, (caddr_t)(buf + off), want, off, UIO_SYSSPACE,
++		    IO_NOCACHE, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx)) != 0 ||
++		    resid == want) {
++			kfree_data(buf, (size_t)fsize);
++			vnode_put(vp);
++			return false;
++		}
++		off += (off_t)(want - resid);
++	}
++	vnode_put(vp);
++	*out_buf = buf;
++	*out_sz = (size_t)fsize;
++	return true;
++}
++
++static uint8_t nvt_fw_ver;
++static uint16_t nvt_fw_pid;
++
++static bool
++nvt_download_sram(const uint8_t *fw, size_t fw_sz)
++{
++	struct nvt_bin_sec secs[NVT_MAX_PARTITIONS];
++	uint32_t end, pos, info_n = 0, ovly_n = 0, part_n;
++	bool cascade, find_hdr = false;
++	uint8_t sbuf[NVT_SRAM_XFER_LEN + 1];
++
++	if (fw_sz < 0x100U) {
++		return false;
++	}
++	end = le32_at(fw);
++	cascade = (fw[0x20] & 0x02U) != 0U;
++	pos = 0x30U;
++	while (pos < (cascade ? (end / 2U) : end)) {
++		info_n++;
++		pos += 0x10U;
++	}
++	if (cascade) {
++		info_n++;
++	}
++	ovly_n = (fw[0x28] & 0x10U) ? (fw[0x28] & 0x0fU) : 0U;
++	part_n = 2U + ovly_n + info_n;
++	if (part_n > NVT_MAX_PARTITIONS || cascade) {
++		say("rmx3511-touch: unsupported firmware layout (parts=%u cascade=%d)\n",
++		    part_n, cascade);
++		return false;
++	}
++
++	for (uint32_t i = 0; i < part_n; i++) {
++		if (i < 2U) {
++			secs[i].bin_addr = le32_at(&fw[i * 12U]);
++			secs[i].sram_addr = le32_at(&fw[4U + i * 12U]);
++			secs[i].size = le32_at(&fw[8U + i * 12U]);
++			secs[i].crc = le32_at(&fw[0x18U + i * 4U]);
++		} else if (i < 2U + info_n) {
++			uint32_t p = find_hdr ? (end - 0x10U) : (0x30U + 0x10U * (i - 2U));
++			secs[i].sram_addr = le32_at(&fw[p]);
++			secs[i].size = le32_at(&fw[p + 4U]);
++			secs[i].bin_addr = le32_at(&fw[p + 8U]);
++			secs[i].crc = le32_at(&fw[p + 12U]);
++			if (secs[i].bin_addr < end && secs[i].size != 0U) {
++				find_hdr = true;
++			}
++		} else {
++			uint32_t p = secs[1].bin_addr + 0x10U * (i - 2U - info_n);
++			secs[i].sram_addr = le32_at(&fw[p]);
++			secs[i].size = le32_at(&fw[p + 4U]);
++			secs[i].bin_addr = le32_at(&fw[p + 8U]);
++			secs[i].crc = le32_at(&fw[p + 12U]);
++		}
++		if (secs[i].bin_addr + secs[i].size > fw_sz) {
++			say("rmx3511-touch: bad firmware section %u\n", i);
++			return false;
++		}
++	}
++
++	for (int retry = 0; retry < 3; retry++) {
++		uint8_t bld_crc[2] = { NVT_BLD_CRC_EN_ADDR & 0x7fU, 0xffU };
++		uint8_t cmd[2];
++		bool ok = true;
++
++		nvt_bootloader_reset();
++		/* Program HW CRC info for ILM [0] & DLM [1] (hw_crc == 2 => 3-byte length) */
++		if (nvt_write_u24(NVT_ILM_DES_ADDR, secs[0].sram_addr) != 0 ||
++		    nvt_write_u24(NVT_ILM_LENGTH_ADDR, secs[0].size) != 0 ||
++		    nvt_write_u32(NVT_G_ILM_CSUM_ADDR, secs[0].crc) != 0 ||
++		    nvt_write_u24(NVT_DLM_DES_ADDR, secs[1].sram_addr) != 0 ||
++		    nvt_write_u24(NVT_DLM_LENGTH_ADDR, secs[1].size) != 0 ||
++		    nvt_write_u32(NVT_G_DLM_CSUM_ADDR, secs[1].crc) != 0) {
++			continue;
++		}
++
++		for (uint32_t i = 0; i < part_n && ok; i++) {
++			uint32_t rem = secs[i].size ? (secs[i].size + 1U) : 0U;
++			uint32_t sram = secs[i].sram_addr;
++			uint32_t bin = secs[i].bin_addr;
++
++			while (rem > 0U) {
++				uint32_t chunk = rem > NVT_SRAM_XFER_LEN ? NVT_SRAM_XFER_LEN : rem;
++				if (nvt_set_page(sram) != 0) {
++					ok = false;
++					break;
++				}
++				sbuf[0] = (uint8_t)(sram & 0x7fU);
++				memcpy(sbuf + 1, fw + bin, chunk);
++				if (nvt_spi_write(sbuf, (uint16_t)(chunk + 1U)) != 0) {
++					ok = false;
++					break;
++				}
++				sram += chunk;
++				bin += chunk;
++				rem -= chunk;
++			}
++		}
++		if (!ok) {
++			continue;
++		}
++
++		/* Enable HW BLD CRC, clear reset status, enable FW CRC, set Boot Ready */
++		(void)nvt_set_page(NVT_BLD_CRC_EN_ADDR);
++		(void)nvt_spi_read(bld_crc, 2U);
++		bld_crc[0] = (uint8_t)(NVT_BLD_CRC_EN_ADDR & 0x7fU);
++		bld_crc[1] |= 0x80U;
++		(void)nvt_spi_write(bld_crc, 2U);
++
++		(void)nvt_set_page(NVT_EVENT_BUF_ADDR);
++		cmd[0] = NVT_RESET_COMPLETE_OFF;
++		cmd[1] = 0x00U;
++		(void)nvt_spi_write(cmd, 2U);
++		cmd[0] = NVT_HOST_CMD_OFF;
++		cmd[1] = 0xAEU;
++		(void)nvt_spi_write(cmd, 2U);
++
++		(void)nvt_write_addr(NVT_BOOT_RDY_ADDR, 1U);
++		rmx_wait_ms(5U);
++
++		for (int w = 0; w < 50; w++) {
++			uint8_t rst[2] = { NVT_RESET_COMPLETE_OFF, 0x00U };
++			(void)nvt_set_page(NVT_EVENT_BUF_ADDR);
++			if (nvt_spi_read(rst, 2U) == 0 && (rst[1] & 0xf0U) == NVT_RESET_STATE_INIT) {
++				uint8_t info[40];
++				memset(info, 0, sizeof(info));
++				info[0] = NVT_FWINFO_OFF;
++				(void)nvt_set_page(NVT_EVENT_BUF_ADDR);
++				(void)nvt_spi_read(info, 39U);
++				nvt_fw_ver = info[1];
++				nvt_fw_pid = (uint16_t)(info[35] | (info[36] << 8));
++				(void)nvt_set_page(NVT_EVENT_BUF_ADDR);
++				say("rmx3511-touch: firmware running fw_ver=0x%02x pid=0x%04x (%u sections)\n",
++				    nvt_fw_ver, nvt_fw_pid, part_n);
++				return true;
++			}
++			rmx_wait_ms(10U);
++		}
++		say("rmx3511-touch: firmware download retry %d timed out\n", retry + 1);
++	}
++	return false;
++}
++
++static void
++nvt_eic_init(void)
++{
++	vm_offset_t eic = v_eic_async + EIC_ASYNC_OFF;
++
++	/* Configure EIC async pin 16 (bank 2 bit 0) for falling-edge latch in INTRAW */
++	wr(eic + EIC_ASYNC_INTIE, rd(eic + EIC_ASYNC_INTIE) & ~BIT32(0));
++	wr(eic + EIC_ASYNC_INTMODE, rd(eic + EIC_ASYNC_INTMODE) | BIT32(0));
++	wr(eic + EIC_ASYNC_INTBOTH, rd(eic + EIC_ASYNC_INTBOTH) & ~BIT32(0));
++	wr(eic + EIC_ASYNC_INTPOL, rd(eic + EIC_ASYNC_INTPOL) & ~BIT32(0));
++	wr(eic + EIC_ASYNC_INTCLR, BIT32(0));
++	say("rmx3511-touch: eic641000a0 ie=0x%x raw=0x%x mode=0x%x pol=0x%x data=0x%x\n",
++	    rd(eic + EIC_ASYNC_INTIE), rd(eic + EIC_ASYNC_INTRAW),
++	    rd(eic + EIC_ASYNC_INTMODE), rd(eic + EIC_ASYNC_INTPOL),
++	    rd(eic + EIC_ASYNC_DATA));
++}
++
++static void
++nvt_try_activate(void)
++{
++	static const char *const paths[] = {
++		"/vendor/firmware/novatek_tm_fw.bin",
++		"/firmware/novatek_tm_fw.bin",
++		"/etc/firmware/novatek_tm_fw.bin",
++	};
++	uint8_t rst[2] = { NVT_RESET_COMPLETE_OFF, 0x00U };
++
++	/* Brief wait on first boot so md0/rootfs is mounted before vnode_lookup */
++	for (int wait = 0; wait < 25 && !__atomic_load_n(&rmx_leaving, __ATOMIC_SEQ_CST); wait++) {
++		for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
++			uint8_t *fw = NULL;
++			size_t fw_sz = 0;
++			if (nvt_read_file(paths[i], &fw, &fw_sz)) {
++				say("rmx3511-touch: loaded %s (%zu bytes)\n", paths[i], fw_sz);
++				touch_ready = nvt_download_sram(fw, fw_sz);
++				kfree_data(fw, fw_sz);
++				if (touch_ready) {
++					nvt_eic_init();
++				}
++				return;
++			}
++		}
++		rmx_wait_ms(200U);
++	}
++
++	/* Fallback check in case firmware is already running in SRAM */
++	(void)nvt_set_page(NVT_EVENT_BUF_ADDR);
++	if (nvt_spi_read(rst, 2U) == 0 && (rst[1] & 0xf0U) == NVT_RESET_STATE_INIT) {
++		touch_ready = true;
++		nvt_eic_init();
++		say("rmx3511-touch: controller firmware already active (rst=0x%02x)\n", rst[1]);
++	} else {
++		say("rmx3511-touch: no novatek_tm_fw.bin in rootfs (/vendor/firmware/); touch standby\n");
++	}
++}
++
++/* ---- Touchscreen polling & coordinate scaling ---- */
++
++static struct {
++	bool     down;
++	uint32_t sx;
++	uint32_t sy;
++} nvt_fingers[NVT_MAX_FINGERS];
++static uint32_t nvt_logged_events;
++
++static uint32_t nvt_csum_errs;
++static uint32_t nvt_spi_errs;
++static uint32_t nvt_idle_ticks;
++static bool nvt_eic_seen;
++static bool nvt_banner_logged;
++
++static void
++touch_poll_step(void)
++{
++	uint8_t pkt[NVT_POINT_BYTES + 2U];
++	uint32_t active_mask = 0;
++	uint8_t sum = 0;
++	vm_offset_t eic = v_eic_async + EIC_ASYNC_OFF;
++	bool eic_edge = (rd(eic + EIC_ASYNC_INTRAW) & BIT32(0)) != 0U;
++	bool any_down = false;
++
++	for (uint32_t slot = 0; slot < NVT_MAX_FINGERS; slot++) {
++		if (nvt_fingers[slot].down) {
++			any_down = true;
++			break;
++		}
++	}
++
++	if (eic_edge) {
++		wr(eic + EIC_ASYNC_INTCLR, BIT32(0));
++		nvt_eic_seen = true;
++		nvt_idle_ticks = 0;
++	} else {
++		nvt_idle_ticks++;
++		/* If EIC INTRAW is latching edges, avoid idle SPI reads; otherwise fall back safely */
++		uint32_t fallback = nvt_eic_seen ? (any_down ? 63U : 250U) : 4U;
++		if (nvt_idle_ticks < fallback) {
++			return;
++		}
++		nvt_idle_ticks = 0;
++	}
++
++	/* NVT_EVENT_BUF_ADDR page stays latched from init; only re-page on SPI read failure */
++	memset(pkt, 0, sizeof(pkt));
++	pkt[0] = (uint8_t)(NVT_EVENT_BUF_ADDR & 0x7fU);
++	if (nvt_spi_read(pkt, sizeof(pkt)) != 0) {
++		(void)nvt_set_page(NVT_EVENT_BUF_ADDR);
++		if (nvt_spi_errs < 8U) {
++			nvt_spi_errs++;
++			say("rmx3511-touch: spi read failed\n");
++		}
++		return;
++	}
++
++	/* Filter ESD / invalid frames and verify NT36672C checksum at pkt[65] */
++	if ((uint8_t)(pkt[1] + 3U) <= 1U || (pkt[5] == 0x77U && pkt[6] == 0x77U)) {
++		return;
++	}
++	for (uint32_t i = 1U; i <= NVT_POINT_BYTES; i++) {
++		sum = (uint8_t)(sum + pkt[i]);
++	}
++	if ((uint8_t)(-sum) != pkt[NVT_POINT_BYTES + 1U]) {
++		if (nvt_csum_errs < 8U) {
++			nvt_csum_errs++;
++			say("rmx3511-touch: bad csum exp=%02x got=%02x pkt=%02x %02x %02x %02x %02x %02x | %02x %02x %02x %02x %02x %02x\n",
++			    (uint8_t)(-sum), pkt[NVT_POINT_BYTES + 1U],
++			    pkt[1], pkt[2], pkt[3], pkt[4], pkt[5], pkt[6],
++			    pkt[7], pkt[8], pkt[9], pkt[10], pkt[11], pkt[12]);
++		}
++		return;
++	}
++
++	for (uint32_t i = 0; i < NVT_MAX_FINGERS; i++) {
++		uint32_t pos = 1U + 6U * i;
++		uint8_t hdr = pkt[pos];
++		uint8_t id = (uint8_t)(hdr >> 3);
++		uint8_t status = (uint8_t)(hdr & 0x07U);
++
++		if (id == 0U || id > NVT_MAX_FINGERS || (status != 1U && status != 2U)) {
++			continue;
++		}
++		uint32_t raw_x = ((uint32_t)pkt[pos + 1] << 4) | ((uint32_t)pkt[pos + 3] >> 4);
++		uint32_t raw_y = ((uint32_t)pkt[pos + 2] << 4) | ((uint32_t)pkt[pos + 3] & 0x0fU);
++		if (raw_x >= NVT_SCREEN_W || raw_y >= NVT_SCREEN_H) {
++			continue;
++		}
++
++		uint32_t slot = id - 1U;
++		uint32_t sx = (raw_x * 65535U) / (NVT_SCREEN_W - 1U);
++		uint32_t sy = (raw_y * 65535U) / (NVT_SCREEN_H - 1U);
++		active_mask |= (1U << slot);
++
++		if (!nvt_fingers[slot].down) {
++			nvt_fingers[slot].down = true;
++			nvt_fingers[slot].sx = sx;
++			nvt_fingers[slot].sy = sy;
++			if (!nvt_banner_logged) {
++				nvt_banner_logged = true;
++				say("rmx3511-touch: state fw_ver=0x%02x pid=0x%04x eic_seen=%d edge=%d raw=0x%x\n",
++				    nvt_fw_ver, nvt_fw_pid, nvt_eic_seen, eic_edge,
++				    rd(eic + EIC_ASYNC_INTRAW));
++			}
++			if (nvt_logged_events < 30U) {
++				nvt_logged_events++;
++				say("rmx3511-touch: down id=%u st=%u x=%u y=%u (%02x %02x %02x %02x) edge=%d\n",
++				    id, status, raw_x, raw_y, pkt[pos], pkt[pos + 1], pkt[pos + 2], pkt[pos + 3],
++				    eic_edge);
++			}
++			hakios_touch_post(HAKIOS_TOUCH_DOWN, slot, sx, sy);
++		} else if (nvt_fingers[slot].sx != sx || nvt_fingers[slot].sy != sy) {
++			nvt_fingers[slot].sx = sx;
++			nvt_fingers[slot].sy = sy;
++			hakios_touch_post(HAKIOS_TOUCH_MOVE, slot, sx, sy);
++		}
++	}
++
++	for (uint32_t slot = 0; slot < NVT_MAX_FINGERS; slot++) {
++		if (nvt_fingers[slot].down && !(active_mask & (1U << slot))) {
++			nvt_fingers[slot].down = false;
++			if (nvt_logged_events < 30U) {
++				nvt_logged_events++;
++				say("rmx3511-touch: up id=%u\n", slot + 1U);
++			}
++			hakios_touch_post(HAKIOS_TOUCH_UP, slot, nvt_fingers[slot].sx, nvt_fingers[slot].sy);
++		}
++	}
++}
++
++/* ---- Main polling thread and lifecycle ---- */
++
++static void
++rmx3511_input_thread(void *arg __unused, wait_result_t wres __unused)
++{
++	uint32_t tick = 0;
++
++	thread_set_thread_name(current_thread(), "rmx3511-input");
++	__atomic_store_n(&rmx_busy, true, __ATOMIC_SEQ_CST);
++
++	if (touch_enabled) {
++		nvt_try_activate();
++	}
++	__atomic_store_n(&rmx_busy, false, __ATOMIC_SEQ_CST);
++
++	while (!__atomic_load_n(&rmx_leaving, __ATOMIC_SEQ_CST)) {
++		__atomic_store_n(&rmx_busy, true, __ATOMIC_SEQ_CST);
++		if (!__atomic_load_n(&rmx_leaving, __ATOMIC_SEQ_CST)) {
++			if (btn_enabled && (tick & 1U) == 0U) {
++				btn_poll_step();
++			}
++			if (touch_enabled && touch_ready) {
++				touch_poll_step();
++			}
++		}
++		__atomic_store_n(&rmx_busy, false, __ATOMIC_SEQ_CST);
++		tick++;
++		rmx_wait_ms(8U);
++	}
++	thread_terminate(current_thread());
++}
++
++void
++hakios_rmx3511_input_init(void)
++{
++	int32_t arg_btn = 1, arg_touch = 1;
++	thread_t th;
++
++	if (!rmx3511_board_active()) {
++		return;
++	}
++	(void)PE_parse_boot_argn("buttons", &arg_btn, sizeof(arg_btn));
++	(void)PE_parse_boot_argn("touchscreen", &arg_touch, sizeof(arg_touch));
++	if (arg_btn == 0 && arg_touch == 0) {
++		return;
++	}
++
++	if (!map_block(&v_gpio, AP_GPIO_PA, AP_GPIO_SIZE, "ap_gpio")) {
++		return;
++	}
++	if (arg_btn != 0) {
++		if (map_block(&v_adi, ADI_PA, ADI_SIZE, "adi") &&
++		    map_block(&v_adi_slave, ADI_SLAVE_PA, ADI_SLAVE_SIZE, "adi_slave")) {
++			btn_enabled = btn_probe_init();
++		}
++	}
++	if (arg_touch != 0) {
++		if (map_block(&v_apb, AP_APB_PA, AP_APB_SIZE, "ap_apb") &&
++		    map_block(&v_clk, AP_CLK_PA, AP_CLK_SIZE, "ap_clk") &&
++		    map_block(&v_spi3, SPI3_PA, SPI3_SIZE, "spi3") &&
++		    map_block(&v_eic_async, EIC_ASYNC_PAGE_PA, 0x1000U, "eic_async")) {
++			touch_enabled = nvt_probe_chip();
++		}
++	}
++
++	if (!btn_enabled && !touch_enabled) {
++		return;
++	}
++	if (kernel_thread_start(rmx3511_input_thread, NULL, &th) == KERN_SUCCESS) {
++		rmx_started = true;
++		thread_deallocate(th);
++	}
++}
++
++void
++hakios_rmx3511_input_quiesce(void)
++{
++	__atomic_store_n(&rmx_leaving, true, __ATOMIC_SEQ_CST);
++	if (!rmx_started) {
++		return;
++	}
++	for (uint32_t i = 0; i < 100000U && __atomic_load_n(&rmx_busy, __ATOMIC_SEQ_CST); i++) {
++		spin_us(10U);
++	}
++}
+diff --git a/bsd/dev/board/ufs.c b/bsd/dev/board/ufs.c
+index efb5d3b..bf090d1 100644
+--- a/bsd/dev/board/ufs.c
++++ b/bsd/dev/board/ufs.c
+@@ -41,6 +41,7 @@
+ #include <mach/mach_types.h>
+ #include <mach/vm_param.h>
+ #include <miscfs/devfs/devfs.h>
++#include <pexpert/device_tree.h>
+ #include <pexpert/pexpert.h>
+ #include <sys/buf.h>
+ #include <sys/conf.h>
+@@ -178,7 +179,7 @@ static volatile bool ufs_closing;      /* the run is ending: nothing more is ask
+ static volatile bool ufs_asking;       /* a request is about to be raised, or raised and not answered (see hakios_ufs_close) */
+ static uint32_t ufs_bsize[BLOCK_MAX_PARTS];   /* the block size each device is counted in (spec_open sets 512) */
+ static int ufs_bmajor = -1, ufs_cmajor = -1;
+-static bool ufs_ready, ufs_dead;
++static bool ufs_ready, ufs_dead, ufs_standalone;
+ static uint64_t ufs_requests, ufs_errors, ufs_bytes, ufs_wait_us;
+ static uint64_t ufs_async, ufs_async_inline, ufs_queue_most;  /* requests that do not wait (ufs_workers) */
+ static uint64_t ufs_copy_us;                    /* copying out of the loader's buffer */
+@@ -545,9 +546,15 @@ ufs_read_mailbox(uint32_t part, uint64_t offset, uint8_t *dst, uint64_t len)
+ 	static uint8_t *bounce;
+ 	int error = 0;
+ 
++	if (ufs_standalone || ufs_page == NULL) {
++		return EIO;
++	}
+ 	if (bounce == NULL) {
+ 		bounce = kalloc_data(ufs_buffer_size, Z_WAITOK);
+-		if (bounce == NULL) {
++		if (ufs_standalone || ufs_page == NULL) {
++		return EIO;
++	}
++	if (bounce == NULL) {
+ 			return ENOMEM;
+ 		}
+ 	}
+@@ -852,6 +859,9 @@ ufs_var_io(bool write, uint64_t offset, uint8_t *p, uint64_t len)
+ 		return ufs_var_write_blocks(offset, p, len);
+ 	}
+ 	bounce = kalloc_data(ufs_buffer_size, Z_WAITOK);
++	if (ufs_standalone || ufs_page == NULL) {
++		return EIO;
++	}
+ 	if (bounce == NULL) {
+ 		return ENOMEM;
+ 	}
+@@ -1209,6 +1219,9 @@ ufs_cread(dev_t dev, struct uio *uio, __unused int ioflag)
+ 		return EINVAL;
+ 	}
+ 	bounce = kalloc_data(ufs_buffer_size, Z_WAITOK);
++	if (ufs_standalone || ufs_page == NULL) {
++		return EIO;
++	}
+ 	if (bounce == NULL) {
+ 		return ENOMEM;
+ 	}
+@@ -1254,7 +1267,10 @@ ufs_cwrite(dev_t dev, struct uio *uio, __unused int ioflag)
+ 			return EINVAL;
+ 		}
+ 		bounce = kalloc_data(ufs_buffer_size, Z_WAITOK);
+-		if (bounce == NULL) {
++		if (ufs_standalone || ufs_page == NULL) {
++		return EIO;
++	}
++	if (bounce == NULL) {
+ 			return ENOMEM;
+ 		}
+ 		while (error == 0 && uio_resid(uio) > 0) {
+@@ -1283,6 +1299,9 @@ ufs_cwrite(dev_t dev, struct uio *uio, __unused int ioflag)
+ 		return EINVAL;
+ 	}
+ 	bounce = kalloc_data(ufs_buffer_size, Z_WAITOK);
++	if (ufs_standalone || ufs_page == NULL) {
++		return EIO;
++	}
+ 	if (bounce == NULL) {
+ 		return ENOMEM;
+ 	}
+@@ -2003,6 +2022,197 @@ ufs_watch_start(void)
+ 
+ /* ---- bringing it up ---- */
+ 
++static uint32_t
++ufs_register_devs(void)
++{
++	uint32_t made = 0;
++
++	ufs_bmajor = bdevsw_add(-1, &ufs_bdevsw);
++	ufs_cmajor = ufs_bmajor < 0 ? -1 : cdevsw_add_with_bdev(-1, &ufs_cdevsw, ufs_bmajor);
++	if (ufs_cmajor < 0) {
++		printf("ufs: no device numbers to be had\n");
++		return 0;
++	}
++	for (uint32_t i = 0; i < ufs_parts; i++) {
++		char name[48];
++
++		ufs_bsize[i] = ufs_page->part[i].block_size;
++		if (ufs_page->part[i].flags & BLOCK_PART_UNIT) {
++			continue;
++		}
++		snprintf(name, sizeof(name), "ufs_%s", ufs_page->part[i].name);
++		if (devfs_make_node(makedev(ufs_bmajor, i), DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "%s", name) == NULL) {
++			printf("ufs: no node for %s (the same name twice?)\n", name);
++			continue;
++		}
++		snprintf(name, sizeof(name), "rufs_%s", ufs_page->part[i].name);
++		(void)devfs_make_node(makedev(ufs_cmajor, i), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "%s", name);
++		made++;
++	}
++	ufs_ready = true;
++	for (uint32_t i = 0; i < ufs_parts; i++) {
++		if (!(ufs_page->part[i].flags & BLOCK_PART_UNIT) && strncmp((const char *)ufs_page->part[i].name, "darwin", 7) == 0) {
++			(void)hakios_media_publish("disk0", ufs_page->part[i].blocks * ufs_page->part[i].block_size,
++			    ufs_page->part[i].block_size, ufs_bmajor, (int)i);
++			break;
++		}
++	}
++	return made;
++}
++
++static void
++hakios_ufs_init_standalone(void)
++{
++	DTEntry chosen;
++	const void *prop;
++	unsigned int plen = 0;
++	const uint32_t *u;
++	uint8_t *gpt;
++	uint64_t entries_lba;
++	uint32_t count, esize, header_size, want_crc, got_crc, nparts = 0, made;
++	int boot_a_idx = -1;
++
++	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
++	    SecureDTGetProperty(chosen, "rmx3511,ufs-probe", &prop, &plen) != kSuccess ||
++	    plen < 11u * sizeof(uint32_t)) {
++		return;
++	}
++	u = (const uint32_t *)prop;
++	if ((u[6] & 1u) == 0 || (u[5] & 3u) != 3u) {
++		printf("ufs: standalone: controller not left ready by bootloader (hce=%#x hcs=%#x)\n", u[6], u[5]);
++		return;
++	}
++	if (!ufshc_probe_standalone(0x20200000ULL) || ufshc_switch_in(true) != 0) {
++		printf("ufs: standalone: ufshc probe or slot-0 proof failed\n");
++		return;
++	}
++	ufshc_set_luns(1u << 0);
++
++	gpt = kalloc_data(34u * 4096u, Z_WAITOK | Z_ZERO);
++	if (gpt == NULL) {
++		return;
++	}
++	if (ufshc_read(0, 0, gpt, 34u * 4096u) != 0) {
++		printf("ufs: standalone: failed to read LUN 0 GPT blocks 0..33\n");
++		kfree_data(gpt, 34u * 4096u);
++		return;
++	}
++	if (memcmp(gpt + 4096, "EFI PART", 8) != 0) {
++		printf("ufs: standalone: no EFI PART signature on LUN 0 LBA 1\n");
++		kfree_data(gpt, 34u * 4096u);
++		return;
++	}
++	header_size = *(uint32_t *)(gpt + 4096 + 12);
++	want_crc = *(uint32_t *)(gpt + 4096 + 16);
++	*(uint32_t *)(gpt + 4096 + 16) = 0;
++	got_crc = (header_size >= 92u && header_size <= 4096u) ? crc32(0, gpt + 4096, header_size) : ~want_crc;
++	if (got_crc != want_crc) {
++		printf("ufs: standalone: bad GPT header CRC (got %08x want %08x)\n", got_crc, want_crc);
++		kfree_data(gpt, 34u * 4096u);
++		return;
++	}
++	entries_lba = *(uint64_t *)(gpt + 4096 + 72);
++	count = *(uint32_t *)(gpt + 4096 + 80);
++	esize = *(uint32_t *)(gpt + 4096 + 84);
++	if (esize < 128u || entries_lba < 2u || entries_lba >= 34u || count == 0) {
++		printf("ufs: standalone: invalid GPT geometry (lba=%llu count=%u esize=%u)\n", entries_lba, count, esize);
++		kfree_data(gpt, 34u * 4096u);
++		return;
++	}
++
++	ufs_page = kalloc_data(sizeof(struct loader_block), Z_WAITOK | Z_ZERO);
++	if (ufs_page == NULL) {
++		kfree_data(gpt, 34u * 4096u);
++		return;
++	}
++	ufs_standalone = true;
++	ufs_buffer_size = 256u * 1024u;
++	memset(ufs_lun, 0xff, sizeof(ufs_lun));
++
++	for (uint32_t i = 0; i < count && nparts < BLOCK_MAX_PARTS; i++) {
++		uint64_t byte_off = entries_lba * 4096u + (uint64_t)i * esize;
++		if (byte_off + 128u > 34u * 4096u) {
++			break;
++		}
++		const uint8_t *ent = gpt + byte_off;
++		uint64_t guid_lo = 0, guid_hi = 0, first_lba = 0, last_lba = 0;
++		memcpy(&guid_lo, ent, 8);
++		memcpy(&guid_hi, ent + 8, 8);
++		if (guid_lo == 0 && guid_hi == 0) {
++			continue;
++		}
++		memcpy(&first_lba, ent + 32, 8);
++		memcpy(&last_lba, ent + 40, 8);
++		if (last_lba < first_lba) {
++			continue;
++		}
++
++		volatile struct loader_block_part *p = &ufs_page->part[nparts];
++		char pname[36];
++		unsigned ni = 0;
++		for (unsigned k = 0; k < 35u; k++) {
++			uint16_t ch = (uint16_t)ent[56 + 2u * k] | ((uint16_t)ent[56 + 2u * k + 1u] << 8);
++			if (ch == 0) {
++				break;
++			}
++			pname[ni++] = (ch >= 0x20u && ch < 0x7fu) ? (char)ch : '_';
++		}
++		pname[ni] = '\0';
++		if (ni == 0) {
++			continue;
++		}
++		for (unsigned k = 0; k <= ni && k < sizeof(p->name); k++) {
++			p->name[k] = pname[k];
++		}
++		p->block_size = 4096u;
++		p->blocks = last_lba - first_lba + 1u;
++		p->start_lba = first_lba;
++		p->unit = 0;
++		p->lun = 0;
++		p->flags = 0;
++		ufs_lun[nparts] = 0;
++		ufs_lun_offset[nparts] = first_lba * 4096u;
++		if (strcmp(pname, "boot_a") == 0) {
++			boot_a_idx = (int)nparts;
++		}
++		if (strcmp(pname, "boot_a") == 0 || strcmp(pname, "my_preload") == 0 ||
++		    strcmp(pname, "super") == 0 || strcmp(pname, "userdata") == 0) {
++			printf("ufs: standalone: part[%u] %-12s lba=%llu..%llu (%llu MB)\n",
++			    nparts, pname, first_lba, last_lba, (p->blocks * 4096u) >> 20);
++		}
++		nparts++;
++	}
++	kfree_data(gpt, 34u * 4096u);
++
++	ufs_parts = nparts;
++	ufs_page->parts = nparts;
++	ufs_native_luns = 1;
++	ufs_native_mapped = true;
++	ufs_native_on = true;
++	ufs_write_part = -1;
++
++	made = ufs_register_devs();
++	printf("ufs: standalone: %u GPT partitions on LUN 0 as /dev/ufs_NAME and /dev/rufs_NAME (READ-ONLY)\n", made);
++	ufs_workers_start();
++
++	if (boot_a_idx >= 0) {
++		uint8_t *blk = kalloc_data(4096u, Z_WAITOK | Z_ZERO);
++		if (blk != NULL) {
++			if (ufs_read((uint32_t)boot_a_idx, 0, blk, 4096u) == 0) {
++				printf("ufs: standalone: boot_a[0..15] = %02x %02x %02x %02x %02x %02x %02x %02x '%c%c%c%c'\n",
++				    blk[0], blk[1], blk[2], blk[3], blk[4], blk[5], blk[6], blk[7],
++				    (blk[0] >= 32 && blk[0] < 127) ? blk[0] : '.',
++				    (blk[1] >= 32 && blk[1] < 127) ? blk[1] : '.',
++				    (blk[2] >= 32 && blk[2] < 127) ? blk[2] : '.',
++				    (blk[3] >= 32 && blk[3] < 127) ? blk[3] : '.');
++			} else {
++				printf("ufs: standalone: boot_a read failed\n");
++			}
++			kfree_data(blk, 4096u);
++		}
++	}
++}
++
+ void
+ hakios_ufs_init(void)
+ {
+@@ -2011,7 +2221,8 @@ hakios_ufs_init(void)
+ 	vm_offset_t base;
+ 
+ 	if (!PE_parse_boot_argn("ufs_shared_pa", &pa, sizeof(pa)) || pa == 0) {
+-		return;                 /* the loader was not asked for ufs=2: there is nothing to read through */
++		hakios_ufs_init_standalone();
++		return;                 /* no ufs_shared_pa: try standalone read-only link-reuse probe */
+ 	}
+ 	base = ml_io_map_unmappable((vm_offset_t)(pa & ~(UFS_PAGE - 1)),
+ 	    ((pa & (UFS_PAGE - 1)) + sizeof(struct loader_block) + sizeof(struct loader_watch) + UFS_PAGE - 1) & ~(UFS_PAGE - 1),
+@@ -2036,37 +2247,7 @@ hakios_ufs_init(void)
+ 	ufs_seq = ufs_page->answer.answered;      /* a loader that served an earlier kernel counts on from there */
+ 	ufs_watch_start();
+ 
+-	ufs_bmajor = bdevsw_add(-1, &ufs_bdevsw);
+-	ufs_cmajor = ufs_bmajor < 0 ? -1 : cdevsw_add_with_bdev(-1, &ufs_cdevsw, ufs_bmajor);
+-	if (ufs_cmajor < 0) {
+-		printf("ufs: no device numbers to be had\n");
+-		return;
+-	}
+-	for (uint32_t i = 0; i < ufs_parts; i++) {
+-		char name[48];
+-
+-		ufs_bsize[i] = ufs_page->part[i].block_size;
+-		if (ufs_page->part[i].flags & BLOCK_PART_UNIT) {
+-			continue;               /* the units are for this kernel's own driver to be checked against */
+-		}
+-		snprintf(name, sizeof(name), "ufs_%s", ufs_page->part[i].name);
+-		if (devfs_make_node(makedev(ufs_bmajor, i), DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "%s", name) == NULL) {
+-			printf("ufs: no node for %s (the same name twice?)\n", name);
+-			continue;
+-		}
+-		snprintf(name, sizeof(name), "rufs_%s", ufs_page->part[i].name);
+-		(void)devfs_make_node(makedev(ufs_cmajor, i), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "%s", name);
+-		made++;
+-	}
+-	ufs_ready = true;
+-	/* darwin, iOS's whole storage, as IOKit's disk0 (iokit/Kernel/BoardMedia.cpp: MobileGestalt's disk capacity) */
+-	for (uint32_t i = 0; i < ufs_parts; i++) {
+-		if (!(ufs_page->part[i].flags & BLOCK_PART_UNIT) && strncmp((const char *)ufs_page->part[i].name, "darwin", 7) == 0) {
+-			(void)hakios_media_publish("disk0", ufs_page->part[i].blocks * ufs_page->part[i].block_size,
+-			    ufs_page->part[i].block_size, ufs_bmajor, (int)i);
+-			break;
+-		}
+-	}
++	made = ufs_register_devs();
+ 	printf("ufs: %u partitions of the phone's storage as /dev/ufs_NAME and /dev/rufs_NAME, read only, "
+ 	    "through the loader's page at %llx and its %u KB buffer\n", made, pa, ufs_buffer_size >> 10);
+ 	ufs_workers_start();
+diff --git a/bsd/dev/board/ufshc.c b/bsd/dev/board/ufshc.c
+index 56960d6..f38d5ad 100644
+--- a/bsd/dev/board/ufshc.c
++++ b/bsd/dev/board/ufshc.c
+@@ -165,6 +165,9 @@ static bool hc_lost;                            /* this kernel's list was not se
+ static uint32_t hc_slot_buffer = SLOT_BUFFER_DEFAULT;
+ static uint32_t hc_lun_mask = 1;                /* the logical units reads may go to: LUN 0 */
+ static bool hc_usable;
++static bool hc_standalone;
++static volatile uint32_t hc_st_take_back, hc_st_list_in, hc_st_cnr;
++static uint32_t hc_st_sw_in, hc_st_sw_out;
+ static uint32_t hc_leave;                       /* ufs_native_leave=1 (a test): the list left in at the end, for the loader */
+ static volatile bool hc_in, hc_closed, hc_dead;
+ static uint32_t hc_is_in, hc_cnr_in;            /* IS and UTRLCNR when this kernel's list went in */
+@@ -1373,7 +1376,7 @@ ufshc_switch_in(bool prove)
+ 		no = "the loader has taken the controller back";
+ 	} else if (hc_retired & (1u << SLOT_PROOF)) {
+ 		no = "the proof's slot was cleared once, and its command may yet come back";
+-	} else {
++	} else if (!hc_standalone) {
+ 		no = hc_uefi_slot0(uefi_upiu, &uefi_dw0);
+ 	}
+ 	lo = hc_read(UFSHC_UTRLBA);
+@@ -1554,6 +1557,140 @@ SYSCTL_QUAD(_kern_hakios, OID_AUTO, ufs_native_write_errors, CTLFLAG_RD | CTLFLA
+ 
+ /* ---- the probe ---- */
+ 
++static bool
++hc_init_slots_and_poller(vm_offset_t area, uint32_t slots)
++{
++	hc_list_lo = (uint32_t)hc_loader.area_pa;
++	hc_list_hi = (uint32_t)(hc_loader.area_pa >> 32);
++	for (uint32_t i = 0; i < SLOTS; i++) {
++		struct hc_slot *s = &hc_slots[i];
++		struct hc_cmd c;
++
++		s->number = i;
++		s->utrd = (volatile uint32_t *)(area + 32 * i);
++		s->ucd = (volatile uint32_t *)(area + hc_loader.ucd_offset + i * hc_loader.ucd_size);
++		s->ucd_pa = hc_loader.area_pa + hc_loader.ucd_offset + i * hc_loader.ucd_size;
++		if (i >= 1 && i <= slots) {
++			vm_offset_t data = 0;
++
++			if (kmem_alloc_contig(kernel_map, &data, round_page(hc_slot_buffer), PAGE_MASK, 0, 0,
++			    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++				hc_say("ufs: native: not used: no memory for the slots' buffers\n");
++				return false;
++			}
++			s->data = (uint8_t *)data;
++			s->data_pa = kvtophys(data);
++			FlushPoC_DcacheRegion(data, hc_slot_buffer);
++		}
++		hc_make_tur(&c, 0, (uint8_t)i);
++		if (hc_place(s, &c, 0) != 0) {
++			hc_say("ufs: native: not used: slot %u would not take its TEST UNIT READY\n", i);
++			return false;
++		}
++	}
++	PE_parse_boot_argn("ufs_native_spin", &hc_spin_us, sizeof(hc_spin_us));
++	if (hc_spin_us > 5000) {
++		hc_spin_us = 5000;
++	}
++	{
++		thread_t th;
++
++		if (kernel_thread_start(hc_poller, NULL, &th) != KERN_SUCCESS) {
++			hc_say("ufs: native: not used: no poller thread\n");
++			return false;
++		}
++		thread_deallocate(th);
++	}
++	hc_nslots = slots;
++	hc_free = (uint32_t)(((1ULL << (slots + 1)) - 1) & ~1ULL);       /* slots 1..n */
++	hc_usable = true;
++	return true;
++}
++
++bool
++ufshc_probe_standalone(uint64_t hc_pa)
++{
++	uint32_t cap, ver, hcs, hce, is, base, baseu, db, rsr;
++	uint32_t slots = 31;
++	const uint32_t area_size = 0x10000;
++	vm_offset_t area_kern = 0, area;
++	uint64_t area_pa;
++	const char *no = NULL;
++
++	if (!hc_whitelist_selftest()) {
++		return false;
++	}
++	if (hc_pa == 0 || (hc_pa & 0xfff)) {
++		return false;
++	}
++	hc_standalone = true;
++	hc_at = hc_pa;
++	hc = ml_io_map(UFSHC_PHYS, UFSHC_SIZE);
++	cap = hc_read(UFSHC_CAP);
++	ver = hc_read(UFSHC_VER);
++	hcs = hc_read(UFSHC_HCS);
++	hce = hc_read(UFSHC_HCE);
++	is = hc_read(UFSHC_IS);
++	base = hc_read(UFSHC_UTRLBA);
++	baseu = hc_read(UFSHC_UTRLBAU);
++	db = hc_read(UFSHC_UTRLDBR);
++	rsr = hc_read(UFSHC_UTRLRSR);
++	hc_say("ufs: native: standalone at %llx: CAP %08x (%u slots, 64-bit %s), VER %08x, HCE %08x, HCS %08x, IS %08x, list %08x:%08x, db %08x, rsr %08x\n",
++	    UFSHC_PHYS, cap, CAP_NUTRS(cap), (cap & CAP_64AS) ? "yes" : "no", ver, hce, hcs, is, baseu, base, db, rsr);
++
++	if ((hce & 1) == 0) {
++		no = "controller not enabled";
++	} else if ((hcs & (HCS_DP | HCS_UTRLRDY)) != (HCS_DP | HCS_UTRLRDY)) {
++		no = "no device present or transfer list not ready";
++	} else if ((rsr & 1) == 0) {
++		no = "transfer list not running";
++	} else if (ver < 0x200 || ver >= 0x400) {
++		no = "unsupported UFSHCI version";
++	} else if (CAP_NUTRS(cap) < SLOTS) {
++		no = "fewer than 32 slots";
++	} else if ((cap & CAP_64AS) == 0) {
++		no = "no 64-bit addressing";
++	} else if (is & IS_FATAL) {
++		no = "fatal interrupt status";
++	} else if (db != 0) {
++		no = "request in flight";
++	}
++	if (no != NULL) {
++		hc_say("ufs: native: standalone skipped: %s\n", no);
++		return false;
++	}
++
++	if (kmem_alloc_contig(kernel_map, &area_kern, area_size, PAGE_MASK, 0, 0,
++	    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		hc_say("ufs: native: standalone failed: no memory for UTRL/UCD area\n");
++		return false;
++	}
++	area_pa = kvtophys(area_kern);
++	FlushPoC_DcacheRegion(area_kern, area_size);
++	area = ml_io_map_unmappable((vm_offset_t)area_pa, area_size, VM_WIMG_WCOMB);
++
++	hc_st_take_back = 0;
++	hc_loader.hc_pa = hc_pa;
++	hc_loader.area_pa = area_pa;
++	hc_loader.area_size = area_size;
++	hc_loader.ucd_offset = 1024;
++	hc_loader.ucd_size = 1280;
++	hc_loader.slots = SLOTS;
++	hc_loader.uefi_lo = base;
++	hc_loader.uefi_hi = baseu;
++	hc_loader.take_back = &hc_st_take_back;
++	hc_loader.list_in = &hc_st_list_in;
++	hc_loader.switched_in = &hc_st_sw_in;
++	hc_loader.switched_out = &hc_st_sw_out;
++	hc_loader.cnr_at_switch = &hc_st_cnr;
++
++	if (!hc_init_slots_and_poller(area, slots)) {
++		return false;
++	}
++	hc_say("ufs: native: standalone usable (%u slots at pa %llx, %u KB/slot)\n", SLOTS, area_pa, hc_slot_buffer >> 10);
++	return true;
++}
++
+ /*
+  * What the controller looks like as UEFI left it, and whether this kernel may put a list of its
+  * own in (only == true: say so and do not use it).
+@@ -1675,51 +1812,9 @@ ufshc_probe(const struct ufshc_loader *loader, bool only)
+ 	area = ml_io_map_unmappable((vm_offset_t)(loader->area_pa & ~(uint64_t)PAGE_MASK),
+ 	    (vm_size_t)round_page((loader->area_pa & PAGE_MASK) + loader->area_size), VM_WIMG_WCOMB) +
+ 	    (vm_offset_t)(loader->area_pa & PAGE_MASK);
+-	hc_list_lo = (uint32_t)loader->area_pa;
+-	hc_list_hi = (uint32_t)(loader->area_pa >> 32);
+-	for (uint32_t i = 0; i < SLOTS; i++) {
+-		struct hc_slot *s = &hc_slots[i];
+-		struct hc_cmd c;
+-
+-		s->number = i;
+-		s->utrd = (volatile uint32_t *)(area + 32 * i);
+-		s->ucd = (volatile uint32_t *)(area + loader->ucd_offset + i * loader->ucd_size);
+-		s->ucd_pa = loader->area_pa + loader->ucd_offset + i * loader->ucd_size;
+-		if (i >= 1 && i <= slots) {
+-			vm_offset_t data = 0;
+-
+-			if (kmem_alloc_contig(kernel_map, &data, round_page(hc_slot_buffer), PAGE_MASK, 0, 0,
+-			    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+-				hc_say("ufs: native: not used: no memory for the slots' buffers\n");
+-				return false;
+-			}
+-			s->data = (uint8_t *)data;
+-			s->data_pa = kvtophys(data);
+-			FlushPoC_DcacheRegion(data, hc_slot_buffer);
+-		}
+-		hc_make_tur(&c, 0, (uint8_t)i);
+-		if (hc_place(s, &c, 0) != 0) {
+-			hc_say("ufs: native: not used: slot %u would not take its TEST UNIT READY\n", i);
+-			return false;
+-		}
+-	}
+-	/* boot-arg ufs_native_spin=US: how long a waiter looks at its slot before it sleeps, at most 5000 (default 40) */
+-	PE_parse_boot_argn("ufs_native_spin", &hc_spin_us, sizeof(hc_spin_us));
+-	if (hc_spin_us > 5000) {
+-		hc_spin_us = 5000;
+-	}
+-	{
+-		thread_t th;
+-
+-		if (kernel_thread_start(hc_poller, NULL, &th) != KERN_SUCCESS) {
+-			hc_say("ufs: native: not used: no poller thread\n");
+-			return false;
+-		}
+-		thread_deallocate(th);
++	if (!hc_init_slots_and_poller(area, slots)) {
++		return false;
+ 	}
+-	hc_nslots = slots;
+-	hc_free = (uint32_t)(((1ULL << (slots + 1)) - 1) & ~1ULL);       /* slots 1..n */
+-	hc_usable = true;
+ 	hc_say("ufs: native: usable: a list of %u slots at %llx (the loader's), reads in %u of them, %u KB each (the logical units reads may go to are set by board/ufs.c)%s\n",
+ 	    SLOTS, loader->area_pa, slots, hc_slot_buffer >> 10, hc_leave ? "; ufs_native_leave=1: the list is left in "
+ 	    "at the end, for the loader to take back" : "");
+diff --git a/bsd/dev/board/ufshc.h b/bsd/dev/board/ufshc.h
+index 3e0fe1a..06005b7 100644
+--- a/bsd/dev/board/ufshc.h
++++ b/bsd/dev/board/ufshc.h
+@@ -20,6 +20,7 @@ struct ufshc_loader {
+ };
+ 
+ bool ufshc_probe(const struct ufshc_loader *loader, bool only);
++bool ufshc_probe_standalone(uint64_t hc_pa);
+ bool ufshc_available(void);
+ void ufshc_set_luns(uint32_t mask);
+ int ufshc_switch_in(bool prove);
+diff --git a/bsd/sys/board/input.h b/bsd/sys/board/input.h
+index 3243bcb..35a4133 100644
+--- a/bsd/sys/board/input.h
++++ b/bsd/sys/board/input.h
+@@ -71,6 +71,31 @@ void hakios_ft5x06_quiesce(void);       /* its polling stopped, the chip powered
+ void hakios_goodix_init(void);         /* boot-arg touchscreen=1: the phone's Goodix or FocalTech touch screen */
+ void hakios_goodix_quiesce(void);      /* its polling stopped, the chip powered down: at the run's end and on a panic's way out */
+ void hakios_buttons_init(void);        /* boot-arg buttons=1: the phone's power and volume keys */
++void hakios_rmx3511_input_init(void);  /* RMX3511: buttons + NT36672C SPI3 touch */
++void hakios_rmx3511_input_quiesce(void);
++void hakios_rmx3511_gpu_init(void);    /* RMX3511: Mali-G57 MP1 bring-up */
++void hakios_rmx3511_gpu_dump_cached(void);
++
++/* Mali-G57 Stage C hooks consumed by iokit/Kernel/BoardGPU.cpp */
++#define HAKIOS_MALI_MAP_NOEXEC  (1U << 0)
++#define HAKIOS_MALI_MAP_NC      (1U << 1)
++#define HAKIOS_MALI_MAP_RO      (1U << 2)
++
++bool hakios_mali_ready(void);
++bool hakios_mali_parameter(uint32_t which, uint64_t *value);
++uint64_t hakios_mali_address(uint64_t size);
++void hakios_mali_address_free(uint64_t address, uint64_t size);
++bool hakios_mali_map(uint64_t address, uint64_t phys, uint32_t flags);
++void hakios_mali_mapped(void);
++bool hakios_mali_unmap(uint64_t address, uint64_t size);
++void hakios_mali_to_memory(void *start, uint64_t size);
++uint64_t hakios_mali_submit(uint64_t jc, uint32_t requirements, bool *out_fault);
++bool hakios_mali_wait_fence(uint64_t fence, uint64_t timeout_ms);
++bool hakios_mali_done64(uint64_t fence);
++uint64_t hakios_mali_last64(void);
++void hakios_mali_caches_clean_inv(void);
++void hakios_mali_stop(void);
++void hakios_mali_record_test(const char *line);
+ void hakios_ufs_init(void);           /* ufs=2 to xnuloader: the phone's storage, read only, through the loader (ufs_shared_pa=) */
+ void hakios_ufs_report(const char *when); /* where reading the storage has spent its time so far */
+ bool hakios_ufs_dev(dev_t dev);           /* one of the storage's devices */
+diff --git a/iokit/Kernel/BoardGPU.cpp b/iokit/Kernel/BoardGPU.cpp
+index 8f4aeb1..562f426 100644
+--- a/iokit/Kernel/BoardGPU.cpp
++++ b/iokit/Kernel/BoardGPU.cpp
+@@ -74,12 +74,80 @@ static void gpuSayWhose(void);
+ bool hakios_gpu_recover(void);
+ void hakios_gpu_stop(void);
+ 
++#define HAKIOS_MALI_MAP_NOEXEC  (1U << 0)
++#define HAKIOS_MALI_MAP_NC      (1U << 1)
++#define HAKIOS_MALI_MAP_RO      (1U << 2)
++bool hakios_mali_ready(void);
++bool hakios_mali_parameter(uint32_t which, uint64_t * value);
++uint64_t hakios_mali_address(uint64_t size);
++void hakios_mali_address_free(uint64_t address, uint64_t size);
++bool hakios_mali_map(uint64_t address, uint64_t phys, uint32_t flags);
++void hakios_mali_mapped(void);
++bool hakios_mali_unmap(uint64_t address, uint64_t size);
++void hakios_mali_to_memory(void * start, uint64_t size);
++uint64_t hakios_mali_submit(uint64_t jc, uint32_t requirements, bool * out_fault);
++bool hakios_mali_wait_fence(uint64_t fence, uint64_t timeout_ms);
++bool hakios_mali_wait_fence_gpu(uint64_t fence, uint64_t timeout_ms);
++bool hakios_mali_done64(uint64_t fence);
++uint64_t hakios_mali_last64(void);
++void hakios_mali_caches_clean_inv(void);
++void hakios_mali_stop(void);
++void hakios_mali_record_test(const char * line);
++
+ void HakiosGPUStart(void);
+ void HakiosGPUStop(void);
+ void MiniIOMobileFramebufferShow(const uint8_t * pixels, uint32_t width, uint32_t height, uint32_t rowBytes);
+ void MiniIOMobileFramebufferPanel(uint32_t * width, uint32_t * height);
+ }
+ 
++static inline bool
++gpuReady(void)
++{
++	return hakios_mali_ready() || hakios_gpu_ready();
++}
++
++static inline uint64_t
++gpuAddressAlloc(uint64_t size)
++{
++	return hakios_mali_ready() ? hakios_mali_address(size) : hakios_gpu_address(size);
++}
++
++static inline void
++gpuAddressFree(uint64_t address, uint64_t size)
++{
++	if (hakios_mali_ready()) {
++		hakios_mali_address_free(address, size);
++	} else {
++		hakios_gpu_address_free(address, size);
++	}
++}
++
++static inline bool
++gpuUnmapPages(uint64_t address, uint64_t size)
++{
++	return hakios_mali_ready() ? hakios_mali_unmap(address, size) : hakios_gpu_unmap(address, size);
++}
++
++static inline void
++gpuMapped(void)
++{
++	if (hakios_mali_ready()) {
++		hakios_mali_mapped();
++	} else {
++		hakios_gpu_mapped();
++	}
++}
++
++static inline void
++gpuToMemory(void * start, uint64_t size)
++{
++	if (hakios_mali_ready()) {
++		hakios_mali_to_memory(start, size);
++	} else {
++		hakios_gpu_to_memory(start, size);
++	}
++}
++
+ /* Linux's include/uapi/drm/msm_drm.h and drm.h: the requests' numbers and structures. */
+ enum {
+ 	kDrmGemClose            = 0x09,
+@@ -101,6 +169,21 @@ enum {
+ 	kHakiosGPUWorked       = 0x7d,         /* ours: how long the 3D core itself has worked, and on how many */
+ 	kHakiosSurface         = 0x7e,         /* ours: an IOSurface's memory as a buffer */
+ 	kHakiosShow            = 0x7f,         /* ours: pixels of the caller's onto the panel, to see a test's result */
++
++	/* Mali-G57 Panfrost bridge (include/uapi/drm/panfrost_drm.h + syncobj + IOSurface) */
++	kPanfrostGetParam        = 0x100,
++	kPanfrostCreateBO        = 0x101,
++	kPanfrostMmapBO          = 0x102,
++	kPanfrostDestroyBO       = 0x103,
++	kPanfrostSubmit          = 0x104,
++	kPanfrostWaitBO          = 0x105,
++	kPanfrostMadvise         = 0x106,
++	kPanfrostImportIOSurface = 0x107,
++	kPanfrostSyncobjCreate   = 0x108,
++	kPanfrostSyncobjDestroy  = 0x109,
++	kPanfrostSyncobjWait     = 0x10a,
++	kPanfrostSyncobjReset    = 0x10b,
++	kPanfrostTestReport      = 0x10c,
+ };
+ 
+ struct msm_timespec {
+@@ -175,6 +258,73 @@ struct hakios_host {
+ 	uint32_t flags;                         /* MSM_BO_GPU_READONLY, or 0 */
+ };
+ #define GPU_BUFFER_HOST         0x40000000u     /* in gpu_buffer.flags: a kHakiosHost buffer (never kept for another) */
++#define GPU_BUFFER_MALI_HEAP    0x20000000u
++#define GPU_BUFFER_MALI_NOEXEC  0x10000000u
++#define GPU_BUFFER_MALI_NC      0x08000000u
++#define MALI_BO_NOEXEC          1u
++#define MALI_BO_HEAP            2u
++#define MALI_BO_HEAP_CAP        (8ull << 20)
++#define MALI_SYNCOBJ_MAX        256u
++#define MALI_SYNCOBJ_SIG_INIT   1u
++#define MALI_SYNCOBJ_WAIT_ALL   1u
++
++struct panfrost_param {
++	uint32_t param, pad;
++	uint64_t value;
++};
++struct panfrost_create_bo {
++	uint32_t size, flags, handle, pad;
++	uint64_t offset;
++};
++struct panfrost_mmap_bo {
++	uint32_t handle, flags;
++	uint64_t offset;
++};
++struct panfrost_submit {
++	uint64_t jc;
++	uint64_t in_syncs;
++	uint32_t in_sync_count;
++	uint32_t out_sync;
++	uint64_t bo_handles;
++	uint32_t bo_handle_count;
++	uint32_t requirements;
++	uint64_t fence;
++};
++struct panfrost_wait_bo {
++	uint32_t handle, pad;
++	int64_t timeout_ns;
++};
++struct panfrost_madvise {
++	uint32_t handle, madv, retained;
++};
++struct panfrost_import_iosurface {
++	uint32_t surface_id, flags, handle, row_bytes;
++	uint64_t gpu_va, size;
++	uint32_t offset, width, height, pixel_format;
++};
++struct panfrost_syncobj_create {
++	uint32_t flags, handle;
++};
++struct panfrost_syncobj_handle {
++	uint32_t handle, pad;
++};
++struct panfrost_syncobj_wait {
++	uint64_t handles;
++	int64_t timeout_ns;
++	uint32_t count_handles, flags, first_signaled, pad;
++};
++struct panfrost_syncobj_array {
++	uint64_t handles;
++	uint32_t count_handles, pad;
++};
++struct panfrost_test_report {
++	char line[256];
++};
++struct mali_syncobj {
++	bool used;
++	bool signaled;
++	uint64_t fence;
++};
+ 
+ struct hakios_surface {
+ 	uint32_t surface;                       /* the IOSurface's ID */
+@@ -350,9 +500,17 @@ MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds)
+ 	bool done = true;
+ 
+ 	if (fence != 0 && gGPULock != NULL) {
+-		IOLockLock(gGPULock);
+-		done = !hakios_gpu_ready() || gpuWait(fence, milliseconds);
+-		IOLockUnlock(gGPULock);
++		if (hakios_mali_ready()) {
++			done = hakios_mali_wait_fence((uint64_t)fence, milliseconds);
++			if (done && surface->kbase != NULL && surface->info.allocSize != 0 && surface->cpuSynced != fence && surface->scanoutPhys == 0) {
++				hakios_mali_to_memory(surface->kbase + PAGE_SIZE, round_page_64(surface->info.allocSize));
++				surface->cpuSynced = fence;
++			}
++		} else {
++			IOLockLock(gGPULock);
++			done = !gpuReady() || gpuWait(fence, milliseconds);
++			IOLockUnlock(gGPULock);
++		}
+ 	}
+ 	return done;
+ }
+@@ -400,6 +558,22 @@ millisecondsUntil(const struct msm_timespec * when)
+ 	return (uint64_t) left / NSEC_PER_MSEC > GPU_PATIENCE_MS ? GPU_PATIENCE_MS : (uint64_t) left / NSEC_PER_MSEC;
+ }
+ 
++static uint64_t
++panfrostMsUntil(int64_t timeout_ns)
++{
++	uint64_t now;
++
++	if (timeout_ns <= 0) {
++		return 0;
++	}
++	absolutetime_to_nanoseconds(mach_continuous_time(), &now);
++	if (timeout_ns <= (int64_t) now) {
++		return 0;
++	}
++	uint64_t diff_ms = ((uint64_t) timeout_ns - now) / NSEC_PER_MSEC;
++	return diff_ms > GPU_PATIENCE_MS ? GPU_PATIENCE_MS : diff_ms;
++}
++
+ /*
+  * A wait that was to end at a time that had passed when it was asked for, and the GPU was not
+  * done: whoever asked goes on as if it were (a picture is shown half drawn). That is what comes
+@@ -474,7 +648,11 @@ void
+ HakiosGPUStop(void)
+ {
+ 	IOLockLock(gGPULock);
+-	hakios_gpu_stop();
++	if (hakios_mali_ready()) {
++		hakios_mali_stop();
++	} else {
++		hakios_gpu_stop();
++	}
+ 	IOLockUnlock(gGPULock);
+ }
+ 
+@@ -494,6 +672,8 @@ struct gpu_buffer {
+ 	uint32_t                        fence;          /* the last submission that names it (0: none has) */
+ 	uint64_t                        flushSize;      /* what of it is pushed out of the cache, when not all (0: all) */
+ 	IOMemoryMap *                   map;            /* a kHakiosHost buffer's pages in the kernel (for the cache pushes) */
++	IOMemoryMap *                   userMap;        /* kPanfrostMmapBO task mapping lifetime */
++	uint64_t                        panfrostFence;  /* 64-bit Mali completion fence */
+ 	uint32_t                        flushed;        /* the submission (fFlushes) that last looked at it for the cache: once a submission */
+ };
+ 
+@@ -510,6 +690,7 @@ struct gpu_left {
+ 	MiniIOSurface *                 surface;
+ 	bool                            client;
+ 	uint64_t                        address, size;
++	uint64_t                        panfrostFence;
+ 	uint32_t                        fence, flags;
+ };
+ #define GPU_LEFT                64
+@@ -568,6 +749,8 @@ class HakiosGPUUserClient : public IOUserClient
+ 	uint32_t                fLeftCount, fLeftRoom;
+ 	struct gpu_kept         fKept[GPU_KEPT];
+ 	uint64_t                fKeptBytes;
++	struct mali_syncobj     fSyncobjs[MALI_SYNCOBJ_MAX];
++	uint64_t                fPanfrostLastFence;
+ 
+ 	struct gpu_buffer * buffer(uint32_t handle);
+ 	struct gpu_buffer * newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint64_t size, uint32_t flags, uint32_t * handle,
+@@ -585,6 +768,15 @@ class HakiosGPUUserClient : public IOUserClient
+ 	IOReturn gemInfo(struct msm_gem_info * request);
+ 	IOReturn submit(struct msm_gem_submit * request);
+ 	IOReturn show(const struct hakios_show * request);
++	IOReturn panfrostCreateBO(struct panfrost_create_bo * request);
++	IOReturn panfrostMmapBO(struct panfrost_mmap_bo * request);
++	IOReturn panfrostImportIOSurface(struct panfrost_import_iosurface * request);
++	IOReturn panfrostSubmit(struct panfrost_submit * request);
++	IOReturn panfrostWaitBO(struct panfrost_wait_bo * request);
++	IOReturn panfrostSyncobjCreate(struct panfrost_syncobj_create * request);
++	IOReturn panfrostSyncobjDestroy(const struct panfrost_syncobj_handle * request);
++	IOReturn panfrostSyncobjWait(struct panfrost_syncobj_wait * request);
++	IOReturn panfrostSyncobjReset(const struct panfrost_syncobj_array * request);
+ 
+ public:
+ 	bool says(uint64_t address, const char * which);
+@@ -812,7 +1004,7 @@ HakiosGPUUserClient::initWithTask(task_t owningTask, void * securityID, UInt32 t
+ bool
+ HakiosGPUUserClient::start(IOService * provider)
+ {
+-	if (!hakios_gpu_ready() || !IOUserClient::start(provider)) {
++	if (!gpuReady() || !IOUserClient::start(provider)) {
+ 		return false;
+ 	}
+ 	fBuffers = IONewZero(struct gpu_buffer, GPU_BUFFERS);
+@@ -864,11 +1056,17 @@ HakiosGPUUserClient::freeBuffer(struct gpu_buffer * slot)
+ 	slot->memory = NULL;
+ 	slot->surface = NULL;
+ 	slot->map = NULL;
++	slot->userMap = NULL;
+ 	slot->client = false;
+ 	fBufferCount--;
+ 	fBufferBytes -= b->size;
++	if (b->userMap != NULL) {
++		b->userMap->release();
++		b->userMap = NULL;
++	}
+ 
+-	bool busy = hakios_gpu_ready() && b->fence != 0 && !hakios_gpu_done(b->fence);
++	bool busy = gpuReady() && (b->panfrostFence != 0 ? !hakios_mali_done64(b->panfrostFence) :
++	    (b->fence != 0 && !hakios_gpu_done(b->fence)));
+ 
+ 	if (busy && fLeftCount == fLeftRoom) {
+ 		reap();                                 /* (those the GPU is done with by now make room first) */
+@@ -888,7 +1086,7 @@ HakiosGPUUserClient::freeBuffer(struct gpu_buffer * slot)
+ 		}
+ 	}
+ 	if (busy && fLeftCount == fLeftRoom) {
+-		busy = !gpuWait(b->fence, 1000);        /* (nowhere to keep it: this one is waited for) */
++		busy = b->panfrostFence != 0 ? !hakios_mali_wait_fence(b->panfrostFence, 1000) : !gpuWait(b->fence, 1000);        /* (nowhere to keep it: this one is waited for) */
+ 	}
+ 	if (busy && fLeftCount < fLeftRoom) {
+ 		struct gpu_left * left = &fLeft[fLeftCount++];
+@@ -899,6 +1097,7 @@ HakiosGPUUserClient::freeBuffer(struct gpu_buffer * slot)
+ 		left->client = b->client;
+ 		left->address = b->address;
+ 		left->size = b->size;
++		left->panfrostFence = b->panfrostFence;
+ 		left->fence = b->fence;
+ 		left->flags = b->flags;
+ 	} else {
+@@ -918,12 +1117,12 @@ HakiosGPUUserClient::freeBuffer(struct gpu_buffer * slot)
+ 			if (said++ < 8) {
+ 				IOLog("HakiosGPU: the GPU is not done with what it was given: a buffer of %llu bytes stays its own\n", b->size);
+ 			}
+-		} else if (b->surface == NULL && !b->client && hakios_gpu_ready() &&
++		} else if (b->surface == NULL && !b->client && gpuReady() &&
+ 		    keep(b->memory, b->kernel, b->address, b->size, b->flags)) {
+ 			b->memory = NULL;               /* (now the kept one's) */
+-		} else if (hakios_gpu_ready()) {
+-			if (hakios_gpu_unmap(b->address, b->size)) {
+-				hakios_gpu_address_free(b->address, b->size);
++		} else if (gpuReady()) {
++			if (gpuUnmapPages(b->address, b->size)) {
++				gpuAddressFree(b->address, b->size);
+ 			} else {
+ 				if (b->memory != NULL) b->memory->retain();    /* (the 3D core may still reach them: the pages, and the addresses, stay its own) */
+ 			}
+@@ -946,17 +1145,19 @@ HakiosGPUUserClient::reap(void)
+ {
+ 	for (uint32_t i = 0; i < fLeftCount;) {
+ 		struct gpu_left * left = &fLeft[i];
++		bool done = left->panfrostFence != 0 ? hakios_mali_done64(left->panfrostFence) :
++		    hakios_gpu_done(left->fence);
+ 
+-		if (hakios_gpu_ready() && !hakios_gpu_done(left->fence)) {
++		if (gpuReady() && !done) {
+ 			i++;
+ 			continue;
+ 		}
+-		if (left->surface == NULL && !left->client && hakios_gpu_ready() &&
++		if (left->surface == NULL && !left->client && gpuReady() &&
+ 		    keep(left->memory, NULL, left->address, left->size, left->flags)) {
+ 			left->memory = NULL;
+-		} else if (hakios_gpu_ready()) {
+-			if (hakios_gpu_unmap(left->address, left->size)) {
+-				hakios_gpu_address_free(left->address, left->size);
++		} else if (gpuReady()) {
++			if (gpuUnmapPages(left->address, left->size)) {
++				gpuAddressFree(left->address, left->size);
+ 			} else {
+ 				if (left->memory != NULL) left->memory->retain(); /* (the 3D core may still reach them: the pages, and the addresses, stay its own) */
+ 			}
+@@ -1017,6 +1218,9 @@ HakiosGPUUserClient::clientClose(void)
+ 		if (hakios_gpu_ready() && fLastFence != 0) {
+ 			gpuWait(fLastFence, 1000);
+ 		}
++		if (hakios_mali_ready() && fPanfrostLastFence != 0) {
++			(void)hakios_mali_wait_fence(fPanfrostLastFence, 1000);
++		}
+ 		giveBack();
+ 		if (fLeftCount != 0) {
+ 			IOLog("HakiosGPU: the GPU is not done with %u buffers of a program that is gone: they stay its own\n", fLeftCount);
+@@ -1101,7 +1305,7 @@ HakiosGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint6
+ 			break;
+ 		}
+ 	}
+-	if (b == NULL || (b->address = hakios_gpu_address(size)) == 0) {
++	if (b == NULL || (b->address = gpuAddressAlloc(size)) == 0) {
+ 		if (gpuRefusalSaid()) {
+ 			IOLog("HakiosGPU: no %s left for a buffer of %llu bytes\n", b ? "addresses" : "handles", size);
+ 		}
+@@ -1128,12 +1332,22 @@ HakiosGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint6
+ 			phys = memory->getPhysicalSegment(from + offset, &got, kIOMemoryMapperNone);
+ 		}
+ 
+-		mapped = phys != 0 && hakios_gpu_map(b->address + offset, phys, flags & MSM_BO_GPU_READONLY);
++		if (phys == 0) {
++			mapped = false;
++		} else if (hakios_mali_ready()) {
++			uint32_t mflags = 0;
++			if (flags & GPU_BUFFER_MALI_NOEXEC) mflags |= HAKIOS_MALI_MAP_NOEXEC;
++			if (flags & GPU_BUFFER_MALI_NC)     mflags |= HAKIOS_MALI_MAP_NC;
++			if (flags & MSM_BO_GPU_READONLY)    mflags |= HAKIOS_MALI_MAP_RO;
++			mapped = hakios_mali_map(b->address + offset, phys, mflags);
++		} else {
++			mapped = hakios_gpu_map(b->address + offset, phys, flags & MSM_BO_GPU_READONLY);
++		}
+ 	}
+-	hakios_gpu_mapped();
++	gpuMapped();
+ 	if (!mapped) {
+-		(void)hakios_gpu_unmap(b->address, size);
+-		hakios_gpu_address_free(b->address, size);
++		(void)gpuUnmapPages(b->address, size);
++		gpuAddressFree(b->address, size);
+ 		IOLog("HakiosGPU: a buffer of %llu bytes cannot be entered into the GPU's address space\n", size);
+ 		return NULL;
+ 	}
+@@ -1143,10 +1357,12 @@ HakiosGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint6
+ 	b->pushed = 0;
+ 	b->seen = false;
+ 	b->fence = 0;
++	b->panfrostFence = 0;
+ 	b->flushSize = 0;
+ 	b->flushed = 0;
+ 	b->surface = NULL;
+ 	b->map = NULL;
++	b->userMap = NULL;
+ 	b->client = false;
+ 	fBufferCount++;
+ 	fBufferBytes += size;
+@@ -1160,9 +1376,9 @@ HakiosGPUUserClient::dropKept(struct gpu_kept * k)
+ 	if (k->memory == NULL) {
+ 		return;
+ 	}
+-	if (hakios_gpu_ready()) {
+-		if (hakios_gpu_unmap(k->address, k->size)) {
+-			hakios_gpu_address_free(k->address, k->size);
++	if (gpuReady()) {
++		if (gpuUnmapPages(k->address, k->size)) {
++			gpuAddressFree(k->address, k->size);
+ 		} else {
+ 			k->memory->retain();    /* (the 3D core may still reach them: the pages, and the addresses, stay its own) */
+ 		}
+@@ -1176,7 +1392,7 @@ HakiosGPUUserClient::dropKept(struct gpu_kept * k)
+ bool
+ HakiosGPUUserClient::keep(IOMemoryDescriptor * memory, uint8_t * kernel, uint64_t address, uint64_t size, uint32_t flags)
+ {
+-	if (flags & GPU_BUFFER_HOST) {
++	if (flags & (GPU_BUFFER_HOST | GPU_BUFFER_MALI_HEAP)) {
+ 		return false;                   /* the program's own pages: never another's */
+ 	}
+ 	if (fClosed) {
+@@ -1293,7 +1509,7 @@ HakiosGPUUserClient::gemNew(struct msm_gem_new * request)
+ 		IOMemoryMap * passing = memory->map(kIOMapAnywhere | kIOMapDefaultCache);
+ 		if (passing != NULL) {
+ 			bzero((void *) passing->getVirtualAddress(), (size_t) size);
+-			hakios_gpu_to_memory((void *) passing->getVirtualAddress(), size);
++			gpuToMemory((void *) passing->getVirtualAddress(), size);
+ 			passing->release();
+ 		}
+ 	}
+@@ -1439,7 +1655,7 @@ HakiosGPUUserClient::surfaceBuffer(struct hakios_surface * request)
+ 	if (b != NULL) {
+ 		memory->release();
+ 		MiniIOSurfaceDrop(s);
+-	} else if ((b = newBuffer(s->memory, PAGE_SIZE, mapped, 0, &request->handle, 0, size)) != NULL) {
++	} else if ((b = newBuffer(s->memory, PAGE_SIZE, mapped, hakios_mali_ready() ? GPU_BUFFER_MALI_NOEXEC : 0, &request->handle, 0, size)) != NULL) {
+ 		b->memory = memory;
+ 		b->kernel = s->kbase + PAGE_SIZE;
+ 		b->flushSize = size;
+@@ -2064,13 +2280,518 @@ HakiosGPUUserClient::clientMemoryForType(UInt32 type, IOOptionBits * options, IO
+ 		b->memory->retain();
+ 		b->seen = true;
+ 		*memory = b->memory;
+-		*options = 0;
++		*options = gGPUCached ? 0 : kIOMapWriteCombineCache;
+ 		ret = kIOReturnSuccess;
+ 	}
+ 	IOLockUnlock(gGPULock);
+ 	return ret;
+ }
+ 
++static struct {
++	uint64_t since, waitGpu, flush, hwSub, waitBo, syncWait, alloc, flushedBytes;
++	uint32_t submits, boLoops, waitBos, syncWaits, allocs;
++} gPanStat;
++
++IOReturn
++HakiosGPUUserClient::panfrostCreateBO(struct panfrost_create_bo * request)
++{
++	uint64_t size = round_page_64(request->size);
++	struct msm_gem_new gemReq;
++	struct gpu_buffer * b;
++	IOReturn ret;
++
++	if (!hakios_mali_ready() || size == 0) {
++		return kIOReturnBadArgument;
++	}
++	if ((request->flags & MALI_BO_HEAP) != 0 && size > MALI_BO_HEAP_CAP) {
++		size = MALI_BO_HEAP_CAP;
++	}
++	bzero(&gemReq, sizeof(gemReq));
++	gemReq.size = size;
++	if ((request->flags & MALI_BO_NOEXEC) != 0) {
++		gemReq.flags |= GPU_BUFFER_MALI_NOEXEC;
++	}
++	if ((request->flags & MALI_BO_HEAP) != 0) {
++		gemReq.flags |= GPU_BUFFER_MALI_HEAP;
++	}
++	uint64_t tAlloc0 = mach_absolute_time();
++	ret = gemNew(&gemReq);
++	__atomic_fetch_add(&gPanStat.alloc, mach_absolute_time() - tAlloc0, __ATOMIC_RELAXED);
++	__atomic_fetch_add(&gPanStat.allocs, 1, __ATOMIC_RELAXED);
++	if (ret != kIOReturnSuccess) {
++		return ret;
++	}
++	IOLockLock(gGPULock);
++	b = buffer(gemReq.handle);
++	if (b != NULL) {
++		request->size = (uint32_t) size;
++		request->handle = gemReq.handle;
++		request->offset = b->address;
++	} else {
++		ret = kIOReturnNoMemory;
++	}
++	IOLockUnlock(gGPULock);
++	return ret;
++}
++
++IOReturn
++HakiosGPUUserClient::panfrostMmapBO(struct panfrost_mmap_bo * request)
++{
++	struct gpu_buffer * b;
++	IOMemoryDescriptor * mem;
++	IOMemoryMap * map;
++
++	if (!hakios_mali_ready()) {
++		return kIOReturnUnsupported;
++	}
++	IOLockLock(gGPULock);
++	b = fClosed ? NULL : buffer(request->handle);
++	if (b == NULL) {
++		IOLockUnlock(gGPULock);
++		return kIOReturnBadArgument;
++	}
++	if (b->userMap != NULL) {
++		request->offset = b->userMap->getAddress();
++		b->seen = true;
++		IOLockUnlock(gGPULock);
++		return kIOReturnSuccess;
++	}
++	mem = b->memory;
++	mem->retain();
++	IOLockUnlock(gGPULock);
++
++	map = mem->createMappingInTask(fTask, 0, kIOMapAnywhere | (gGPUCached ? 0 : kIOMapWriteCombineCache));
++	mem->release();
++	if (map == NULL) {
++		return kIOReturnVMError;
++	}
++
++	IOLockLock(gGPULock);
++	b = fClosed ? NULL : buffer(request->handle);
++	if (b == NULL || b->memory != mem) {
++		IOLockUnlock(gGPULock);
++		map->release();
++		return fClosed ? kIOReturnNotOpen : kIOReturnBadArgument;
++	}
++	if (b->userMap != NULL) {
++		request->offset = b->userMap->getAddress();
++		IOLockUnlock(gGPULock);
++		map->release();
++		return kIOReturnSuccess;
++	}
++	b->userMap = map;
++	b->seen = true;
++	request->offset = map->getAddress();
++	IOLockUnlock(gGPULock);
++	return kIOReturnSuccess;
++}
++
++IOReturn
++HakiosGPUUserClient::panfrostImportIOSurface(struct panfrost_import_iosurface * request)
++{
++	struct hakios_surface sreq;
++	struct gpu_buffer * b;
++	IOReturn ret;
++
++	if (!hakios_mali_ready()) {
++		return kIOReturnUnsupported;
++	}
++	bzero(&sreq, sizeof(sreq));
++	sreq.surface = request->surface_id;
++	ret = surfaceBuffer(&sreq);
++	if (ret != kIOReturnSuccess) {
++		return ret;
++	}
++	IOLockLock(gGPULock);
++	b = buffer(sreq.handle);
++	if (b == NULL) {
++		IOLockUnlock(gGPULock);
++		return kIOReturnNotFound;
++	}
++	request->handle = sreq.handle;
++	request->gpu_va = b->address;
++	request->size = sreq.size;
++	request->offset = sreq.offset;
++	request->row_bytes = sreq.rowBytes;
++	request->width = sreq.width;
++	request->height = sreq.height;
++	request->pixel_format = sreq.pixelFormat;
++	IOLockUnlock(gGPULock);
++	return kIOReturnSuccess;
++}
++
++IOReturn
++HakiosGPUUserClient::panfrostSubmit(struct panfrost_submit * request)
++{
++	uint64_t tW0 = 0, tWaitGpu = 0, flushBegan = 0, tSub0 = 0, tFlush = 0, tHwSub = 0, flushedNow = 0;
++	uint32_t * inSyncs = NULL;
++	uint32_t * handles = NULL;
++	uint64_t maxWaitFence = 0;
++	bool fault = false;
++	uint64_t seq = 0;
++	IOReturn ret = kIOReturnBadArgument;
++
++	if (!hakios_mali_ready() || request->jc == 0 || request->bo_handle_count > GPU_SUBMIT_BOS ||
++	    request->in_sync_count > 64) {
++		return kIOReturnBadArgument;
++	}
++	if (request->in_sync_count != 0) {
++		if (request->in_syncs == 0) {
++			return kIOReturnBadArgument;
++		}
++		inSyncs = IONew(uint32_t, request->in_sync_count);
++		if (inSyncs == NULL) {
++			return kIOReturnNoMemory;
++		}
++		if (copyin((user_addr_t) request->in_syncs, inSyncs, request->in_sync_count * sizeof(uint32_t)) != 0) {
++			ret = kIOReturnVMError;
++			goto out;
++		}
++	}
++	if (request->bo_handle_count != 0) {
++		if (request->bo_handles == 0) {
++			ret = kIOReturnBadArgument;
++			goto out;
++		}
++		handles = IONew(uint32_t, request->bo_handle_count);
++		if (handles == NULL) {
++			ret = kIOReturnNoMemory;
++			goto out;
++		}
++		if (copyin((user_addr_t) request->bo_handles, handles, request->bo_handle_count * sizeof(uint32_t)) != 0) {
++			ret = kIOReturnVMError;
++			goto out;
++		}
++	}
++
++	IOLockLock(gGPULock);
++	for (uint32_t i = 0; i < request->in_sync_count; i++) {
++		uint32_t sh = inSyncs[i];
++		if (sh == 0 || sh > MALI_SYNCOBJ_MAX || !fSyncobjs[sh - 1].used) {
++			IOLockUnlock(gGPULock);
++			ret = kIOReturnBadArgument;
++			goto out;
++		}
++		if (fSyncobjs[sh - 1].signaled && fSyncobjs[sh - 1].fence > maxWaitFence) {
++			maxWaitFence = fSyncobjs[sh - 1].fence;
++		}
++	}
++	for (uint32_t i = 0; i < request->bo_handle_count; i++) {
++		struct gpu_buffer * b = buffer(handles[i]);
++		if (b == NULL) {
++			IOLockUnlock(gGPULock);
++			ret = kIOReturnBadArgument;
++			goto out;
++		}
++		if (b->panfrostFence > maxWaitFence) {
++			maxWaitFence = b->panfrostFence;
++		}
++	}
++	if (request->out_sync != 0 &&
++	    (request->out_sync > MALI_SYNCOBJ_MAX || !fSyncobjs[request->out_sync - 1].used)) {
++		IOLockUnlock(gGPULock);
++		ret = kIOReturnBadArgument;
++		goto out;
++	}
++	IOLockUnlock(gGPULock);
++
++	tW0 = mach_absolute_time();
++	/* Wait for dpu_r5p0 to finish scanning out any surface in this submission */
++	IOLockLock(gGPULock);
++	for (uint32_t waited = 0; waited < GPU_SHOWN_WAIT_MS * 10; waited++) {
++		bool reading = false;
++		for (uint32_t bi = 0; bi < request->bo_handle_count && !reading; bi++) {
++			struct gpu_buffer * b = buffer(handles[bi]);
++			reading = b != NULL && b->surface != NULL && b->surface->shownReading != 0;
++		}
++		if (!reading) {
++			break;
++		}
++		if (waited == 1) {
++			gGPUStat.shownWaits++;
++		}
++		IOLockUnlock(gGPULock);
++		hakios_display_poll_settle();
++		if (waited != 0) {
++			delay_for_interval(100, NSEC_PER_USEC);
++		}
++		IOLockLock(gGPULock);
++	}
++	IOLockUnlock(gGPULock);
++	if (maxWaitFence != 0 && !hakios_mali_wait_fence_gpu(maxWaitFence, GPU_PATIENCE_MS)) {
++		ret = kIOReturnTimeout;
++		goto out;
++	}
++
++	{
++	uint64_t flushAgain = 0;
++	flushBegan = mach_absolute_time();
++	tWaitGpu = flushBegan - tW0;
++	nanoseconds_to_absolutetime(GPU_PUSH_AGAIN_MS * NSEC_PER_MSEC, &flushAgain);
++	IOLockLock(gGPULock);
++	fFlushes++;
++	for (uint32_t i = 0; i < request->bo_handle_count; i++) {
++		struct gpu_buffer * b = buffer(handles[i]);
++		if (b == NULL || b->flushed == fFlushes) {
++			continue;
++		}
++		b->flushed = fFlushes;
++		if (b->surface != NULL) {
++			MiniIOSurface * surf = b->surface;
++			uint32_t seed = surf->shared()->seed;
++			if (surf->snapshot != NULL && b->memory == surf->snapshot) {
++				if (!surf->refreshSnapshot()) {
++					continue;
++				}
++				b->seed = surf->snapshotSeed;
++				b->pushed = flushBegan;
++			} else if (seed == b->seed && !b->seen && (surf->drawn != 0 || flushBegan - b->pushed < flushAgain)) {
++				continue;
++			} else {
++				b->seed = seed;
++				b->pushed = flushBegan;
++			}
++		} else if (b->client) {
++			for (uint64_t off = 0; off < b->size;) {
++				IOByteCount len = 0;
++				addr64_t phys = b->memory->getPhysicalSegment(off, &len, kIOMemoryMapperNone);
++				if (phys == 0 || len == 0) break;
++				len = MIN(len, b->size - off);
++				flush_dcache64(phys, (unsigned)len, TRUE);
++				flushedNow += len;
++				off += len;
++			}
++			continue;
++		} else if (!(b->flags & GPU_BUFFER_HOST) && (!b->seen || !gGPUCached)) {
++			continue;
++		}
++		if (b->kernel != NULL && b->flushSize != 0) {
++			hakios_mali_to_memory(b->kernel, b->flushSize);
++			flushedNow += b->flushSize;
++		}
++	}
++	IOLockUnlock(gGPULock);
++	}
++
++	tSub0 = mach_absolute_time();
++	tFlush = tSub0 - flushBegan;
++	seq = hakios_mali_submit(request->jc, request->requirements, &fault);
++	tHwSub = mach_absolute_time() - tSub0;
++	if (seq == 0) {
++		ret = fault ? kIOReturnAborted : kIOReturnTimeout;
++		goto out;
++	}
++
++	IOLockLock(gGPULock);
++	for (uint32_t i = 0; i < request->bo_handle_count; i++) {
++		struct gpu_buffer * b = buffer(handles[i]);
++		if (b != NULL) {
++			b->panfrostFence = seq;
++			if (b->surface != NULL) {
++				b->surface->drawn = (uint32_t)seq;
++			}
++		}
++	}
++	if (request->out_sync != 0) {
++		fSyncobjs[request->out_sync - 1].fence = seq;
++		fSyncobjs[request->out_sync - 1].signaled = true;
++	}
++	fPanfrostLastFence = seq;
++	gPanStat.submits++;
++	gPanStat.boLoops += request->bo_handle_count;
++	gPanStat.waitGpu += tWaitGpu;
++	gPanStat.flush += tFlush;
++	gPanStat.hwSub += tHwSub;
++	gPanStat.flushedBytes += flushedNow;
++	if (gPanStat.since == 0) { gPanStat.since = tW0; }
++	{
++		uint64_t pNanos = 0;
++		absolutetime_to_nanoseconds(mach_absolute_time() - gPanStat.since, &pNanos);
++		if (pNanos >= 5 * NSEC_PER_SEC) {
++			uint64_t wNs = 0, fNs = 0, sNs = 0, wbNs = 0, swNs = 0, aNs = 0;
++			absolutetime_to_nanoseconds(gPanStat.waitGpu, &wNs);
++			absolutetime_to_nanoseconds(gPanStat.flush, &fNs);
++			absolutetime_to_nanoseconds(gPanStat.hwSub, &sNs);
++			absolutetime_to_nanoseconds(__atomic_exchange_n(&gPanStat.waitBo, 0, __ATOMIC_RELAXED), &wbNs);
++			absolutetime_to_nanoseconds(__atomic_exchange_n(&gPanStat.syncWait, 0, __ATOMIC_RELAXED), &swNs);
++			absolutetime_to_nanoseconds(__atomic_exchange_n(&gPanStat.alloc, 0, __ATOMIC_RELAXED), &aNs);
++			uint32_t wbC = __atomic_exchange_n(&gPanStat.waitBos, 0, __ATOMIC_RELAXED);
++			uint32_t swC = __atomic_exchange_n(&gPanStat.syncWaits, 0, __ATOMIC_RELAXED);
++			uint32_t alC = __atomic_exchange_n(&gPanStat.allocs, 0, __ATOMIC_RELAXED);
++			hakios_tl("HakiosGPU-pan: %u sub (%u bos) in %llu ms: waitGpu=%llu ms flush=%llu ms (%llu MB) hwSub=%llu ms waitBO=%u(%llu ms) syncW=%u(%llu ms) alloc=%u(%llu ms) cached=%d\n",
++			    gPanStat.submits, gPanStat.boLoops, pNanos / NSEC_PER_MSEC,
++			    wNs / NSEC_PER_MSEC, fNs / NSEC_PER_MSEC, gPanStat.flushedBytes >> 20,
++			    sNs / NSEC_PER_MSEC, wbC, wbNs / NSEC_PER_MSEC, swC, swNs / NSEC_PER_MSEC, alC, aNs / NSEC_PER_MSEC, (int)gGPUCached);
++			gPanStat.since = mach_absolute_time();
++			gPanStat.submits = gPanStat.boLoops = 0;
++			gPanStat.waitGpu = gPanStat.flush = gPanStat.hwSub = gPanStat.flushedBytes = 0;
++		}
++	}
++	IOLockUnlock(gGPULock);
++	request->fence = seq;
++	ret = kIOReturnSuccess;
++
++out:
++	if (inSyncs != NULL) {
++		IODelete(inSyncs, uint32_t, request->in_sync_count);
++	}
++	if (handles != NULL) {
++		IODelete(handles, uint32_t, request->bo_handle_count);
++	}
++	return ret;
++}
++
++IOReturn
++HakiosGPUUserClient::panfrostWaitBO(struct panfrost_wait_bo * request)
++{
++	struct gpu_buffer * b;
++	uint64_t fence, timeoutMs;
++	uint8_t * flushKva = NULL;
++	uint64_t flushSz = 0;
++
++	if (!hakios_mali_ready()) {
++		return kIOReturnUnsupported;
++	}
++	IOLockLock(gGPULock);
++	b = buffer(request->handle);
++	if (b == NULL) {
++		IOLockUnlock(gGPULock);
++		return kIOReturnBadArgument;
++	}
++	fence = b->panfrostFence;
++	if ((b->client || gGPUCached) && b->kernel != NULL) {
++		flushKva = b->kernel;
++		flushSz = b->flushSize != 0 ? b->flushSize : b->size;
++	}
++	IOLockUnlock(gGPULock);
++
++	uint64_t tWb0 = mach_absolute_time();
++	timeoutMs = panfrostMsUntil(request->timeout_ns);
++	if (fence != 0 && !hakios_mali_wait_fence(fence, timeoutMs)) {
++		return timeoutMs == 0 ? kIOReturnBusy : kIOReturnTimeout;
++	}
++	if (flushKva != NULL && flushSz != 0) {
++		hakios_mali_to_memory(flushKva, flushSz);
++	}
++	__atomic_fetch_add(&gPanStat.waitBo, mach_absolute_time() - tWb0, __ATOMIC_RELAXED);
++	__atomic_fetch_add(&gPanStat.waitBos, 1, __ATOMIC_RELAXED);
++	return kIOReturnSuccess;
++}
++
++IOReturn
++HakiosGPUUserClient::panfrostSyncobjCreate(struct panfrost_syncobj_create * request)
++{
++	IOReturn ret = kIOReturnNoMemory;
++
++	IOLockLock(gGPULock);
++	for (uint32_t i = 0; i < MALI_SYNCOBJ_MAX; i++) {
++		if (!fSyncobjs[i].used) {
++			fSyncobjs[i].used = true;
++			fSyncobjs[i].signaled = (request->flags & MALI_SYNCOBJ_SIG_INIT) != 0;
++			fSyncobjs[i].fence = 0;
++			request->handle = i + 1;
++			ret = kIOReturnSuccess;
++			break;
++		}
++	}
++	IOLockUnlock(gGPULock);
++	return ret;
++}
++
++IOReturn
++HakiosGPUUserClient::panfrostSyncobjDestroy(const struct panfrost_syncobj_handle * request)
++{
++	IOReturn ret = kIOReturnBadArgument;
++
++	IOLockLock(gGPULock);
++	if (request->handle != 0 && request->handle <= MALI_SYNCOBJ_MAX && fSyncobjs[request->handle - 1].used) {
++		bzero(&fSyncobjs[request->handle - 1], sizeof(fSyncobjs[0]));
++		ret = kIOReturnSuccess;
++	}
++	IOLockUnlock(gGPULock);
++	return ret;
++}
++
++IOReturn
++HakiosGPUUserClient::panfrostSyncobjWait(struct panfrost_syncobj_wait * request)
++{
++	uint32_t handles[64];
++	uint64_t fences[64];
++	bool signaled[64];
++	bool waitAll = (request->flags & MALI_SYNCOBJ_WAIT_ALL) != 0;
++	uint64_t timeoutMs;
++
++	if (!hakios_mali_ready() || request->count_handles == 0 || request->count_handles > 64 ||
++	    request->handles == 0) {
++		return kIOReturnBadArgument;
++	}
++	if (copyin((user_addr_t) request->handles, handles, request->count_handles * sizeof(uint32_t)) != 0) {
++		return kIOReturnVMError;
++	}
++
++	IOLockLock(gGPULock);
++	for (uint32_t i = 0; i < request->count_handles; i++) {
++		uint32_t sh = handles[i];
++		if (sh == 0 || sh > MALI_SYNCOBJ_MAX || !fSyncobjs[sh - 1].used) {
++			IOLockUnlock(gGPULock);
++			return kIOReturnBadArgument;
++		}
++		signaled[i] = fSyncobjs[sh - 1].signaled;
++		fences[i] = fSyncobjs[sh - 1].fence;
++	}
++	IOLockUnlock(gGPULock);
++
++	timeoutMs = panfrostMsUntil(request->timeout_ns);
++	for (uint32_t i = 0; i < request->count_handles; i++) {
++		if (!signaled[i]) {
++			if (waitAll) {
++				return timeoutMs == 0 ? kIOReturnBusy : kIOReturnTimeout;
++			}
++			continue;
++		}
++		uint64_t tSw0 = mach_absolute_time();
++		bool swDone = hakios_mali_wait_fence(fences[i], timeoutMs);
++		__atomic_fetch_add(&gPanStat.syncWait, mach_absolute_time() - tSw0, __ATOMIC_RELAXED);
++		__atomic_fetch_add(&gPanStat.syncWaits, 1, __ATOMIC_RELAXED);
++		if (swDone) {
++			if (!waitAll) {
++				request->first_signaled = i;
++				return kIOReturnSuccess;
++			}
++		} else if (waitAll) {
++			return timeoutMs == 0 ? kIOReturnBusy : kIOReturnTimeout;
++		}
++	}
++	if (waitAll) {
++		request->first_signaled = 0;
++		return kIOReturnSuccess;
++	}
++	return timeoutMs == 0 ? kIOReturnBusy : kIOReturnTimeout;
++}
++
++IOReturn
++HakiosGPUUserClient::panfrostSyncobjReset(const struct panfrost_syncobj_array * request)
++{
++	uint32_t handles[64];
++
++	if (request->count_handles == 0 || request->count_handles > 64 || request->handles == 0) {
++		return kIOReturnBadArgument;
++	}
++	if (copyin((user_addr_t) request->handles, handles, request->count_handles * sizeof(uint32_t)) != 0) {
++		return kIOReturnVMError;
++	}
++	IOLockLock(gGPULock);
++	for (uint32_t i = 0; i < request->count_handles; i++) {
++		uint32_t sh = handles[i];
++		if (sh != 0 && sh <= MALI_SYNCOBJ_MAX && fSyncobjs[sh - 1].used) {
++			fSyncobjs[sh - 1].signaled = false;
++			fSyncobjs[sh - 1].fence = 0;
++		}
++	}
++	IOLockUnlock(gGPULock);
++	return kIOReturnSuccess;
++}
++
+ IOReturn
+ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments * args,
+     IOExternalMethodDispatch * dispatch, OSObject * target, void * reference)
+@@ -2092,6 +2813,18 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 		struct hakios_show show;
+ 		struct hakios_worked worked;
+ 		struct hakios_boot_progress progress;
++		struct panfrost_param panParam;
++		struct panfrost_create_bo panCreateBO;
++		struct panfrost_mmap_bo panMmapBO;
++		struct panfrost_submit panSubmit;
++		struct panfrost_wait_bo panWaitBO;
++		struct panfrost_madvise panMadvise;
++		struct panfrost_import_iosurface panImportSurface;
++		struct panfrost_syncobj_create panSyncCreate;
++		struct panfrost_syncobj_handle panSyncHandle;
++		struct panfrost_syncobj_wait panSyncWait;
++		struct panfrost_syncobj_array panSyncArray;
++		struct panfrost_test_report panReport;
+ 	} r;
+ 	size_t size = args->structureInputSize;
+ 	struct gpu_buffer * b;
+@@ -2106,7 +2839,7 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 		 * the client closed is refused under the lock, where a buffer would go into the table: newBuffer, gemNew) */
+ 		return kIOReturnNotOpen;
+ 	}
+-	if (!hakios_gpu_ready() && selector != kHakiosShow) {
++	if (!gpuReady() && selector != kHakiosShow) {
+ 		return kIOReturnNotReady;                       /* given back: the run is ending */
+ 	}
+ 	bzero(&r, sizeof(r));
+@@ -2239,6 +2972,54 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 	case kHakiosUserMemory:
+ 		ret = userBuffer(&r.user);
+ 		break;
++	case kPanfrostGetParam:
++		ret = hakios_mali_parameter(r.panParam.param, &r.panParam.value) ? kIOReturnSuccess : kIOReturnBadArgument;
++		break;
++	case kPanfrostCreateBO:
++		ret = panfrostCreateBO(&r.panCreateBO);
++		break;
++	case kPanfrostMmapBO:
++		ret = panfrostMmapBO(&r.panMmapBO);
++		break;
++	case kPanfrostDestroyBO:
++		IOLockLock(gGPULock);
++		b = buffer(r.close.handle);
++		if (b == NULL) {
++			ret = kIOReturnBadArgument;
++		} else {
++			freeBuffer(b);
++			reap();
++		}
++		IOLockUnlock(gGPULock);
++		break;
++	case kPanfrostSubmit:
++		ret = panfrostSubmit(&r.panSubmit);
++		break;
++	case kPanfrostWaitBO:
++		ret = panfrostWaitBO(&r.panWaitBO);
++		break;
++	case kPanfrostMadvise:
++		r.panMadvise.retained = 1;
++		break;
++	case kPanfrostImportIOSurface:
++		ret = panfrostImportIOSurface(&r.panImportSurface);
++		break;
++	case kPanfrostSyncobjCreate:
++		ret = panfrostSyncobjCreate(&r.panSyncCreate);
++		break;
++	case kPanfrostSyncobjDestroy:
++		ret = panfrostSyncobjDestroy(&r.panSyncHandle);
++		break;
++	case kPanfrostSyncobjWait:
++		ret = panfrostSyncobjWait(&r.panSyncWait);
++		break;
++	case kPanfrostSyncobjReset:
++		ret = panfrostSyncobjReset(&r.panSyncArray);
++		break;
++	case kPanfrostTestReport:
++		r.panReport.line[sizeof(r.panReport.line) - 1] = '\0';
++		hakios_mali_record_test(r.panReport.line);
++		break;
+ 	default:
+ 		if (gpuRefusalSaid()) {
+ 			IOLog("HakiosGPU: request %#x (%zu bytes) is not known here\n", selector, size);
+diff --git a/iokit/Kernel/MiniIOMobileFramebuffer.cpp b/iokit/Kernel/MiniIOMobileFramebuffer.cpp
+index 0a76016..9f45324 100644
+--- a/iokit/Kernel/MiniIOMobileFramebuffer.cpp
++++ b/iokit/Kernel/MiniIOMobileFramebuffer.cpp
+@@ -584,6 +584,8 @@ public:
+ 	volatile uint32_t * fPipeRegs;
+ 	volatile uint32_t * fCtlRegs;
+ 	volatile uint32_t * fIntfRegs;
++	volatile uint32_t * fDpuRegs;
++	bool            fSprdDpu;
+ 	uint32_t        fPipePhys, fCtlPhys, fIntfPhys, fIntfIndex;
+ 	IOBufferMemoryDescriptor * fFlipMemory[FLIP_BUFFERS];
+ 	uint32_t        fFlipBit;
+@@ -1045,6 +1047,7 @@ mapPhysical(uint64_t phys, uint64_t length, IOOptionBits cache)
+  * as before -- unless the board names the pipe, the control path and the reservation, and the pipe is seen fetching the
+  * firmware's framebuffer (so that what is written there is what this driver takes it for).
+  */
++static uint32_t gScanSlotsMade;
+ void
+ IOMobileFramebuffer::flipStart(void)
+ {
+@@ -1054,6 +1057,55 @@ IOMobileFramebuffer::flipStart(void)
+ 
+ 	fFront = 0;
+ 	fPending = FLIP_NONE;
++	fSprdDpu = false;
++	fDpuRegs = NULL;
++	if (gFlip && board != NULL && board->soc != NULL && strcmp(board->soc, "ums9230") == 0 && vinfo.v_physaddr != 0) {
++		frame = ((size_t) fPanelHeight * fRowBytes + 0xfffff) & ~(size_t) 0xfffff;
++		fDpuRegs = (volatile uint32_t *) mapPhysical(0x31000000ULL, 0x1000, kIOMapInhibitCache);
++		if (fDpuRegs != NULL) {
++			const uint32_t ver = fDpuRegs[0x00 / 4];
++			const uint32_t cfg0 = fDpuRegs[0x08 / 4];
++			const uint32_t sec = fDpuRegs[0x14 / 4];
++			const uint32_t mmu = fDpuRegs[0x804 / 4];
++			const uint32_t l0addr = fDpuRegs[0x30 / 4];
++			if (ver == 0x500u && (cfg0 & 1u) == 0 && sec == 0 && (mmu & 1u) == 0 && l0addr == (uint32_t) vinfo.v_physaddr) {
++				static const uint64_t sprdBufs[2] = { 0xC0000000ULL, 0xC1000000ULL };
++				fFlipPhys[0] = vinfo.v_physaddr;
++				fFlipVirt[0] = fBase;
++				count = 1;
++				for (unsigned i = 1; i < FLIP_BUFFERS; i++) {
++					uint8_t * v = (uint8_t *) mapPhysical(sprdBufs[i - 1], frame, kIOMapWriteCombineCache);
++					if (v == NULL) { break; }
++					fFlipPhys[i] = sprdBufs[i - 1];
++					fFlipVirt[i] = v;
++					for (uint32_t y = 0; y < fPanelHeight; y++) {
++						const volatile uint64_t * from = (const volatile uint64_t *) (fBase + (size_t) y * fRowBytes);
++						volatile uint64_t * to = (volatile uint64_t *) (v + (size_t) y * fRowBytes);
++						for (uint32_t x = 0; x < fPanelWidth / 2; x++) { to[x] = from[x]; }
++					}
++					count++;
++				}
++				if (count >= 2) {
++					__builtin_arm_dsb(0xf);
++					fDpuRegs[0x1E4 / 4] = 0x14u;
++					fFlipBytes = frame;
++					fFlipCount = count;
++					fSprdDpu = true;
++					fScanoutOK = gScanout && fWidth == fPanelWidth && fHeight == fPanelHeight &&
++					    (gScanSlotsMade = MiniIOSurfaceSetScanoutPhys(fWidth, fHeight, 0xC2000000ULL, 0x01000000ULL)) > 0;
++					IOLog("MiniIOMobileFramebuffer: sprd dpu_r5p0 scanout=%d\n", fScanoutOK ? 1 : 0);
++					IOLog("MiniIOMobileFramebuffer: flipping (sprd dpu_r5p0): %u frames of %zu KB at %#llx %#llx %#llx\n",
++					    count, frame >> 10, (unsigned long long) fFlipPhys[0], (unsigned long long) fFlipPhys[1],
++					    (unsigned long long) (count > 2 ? fFlipPhys[2] : 0));
++					return;
++				}
++			} else {
++				IOLog("MiniIOMobileFramebuffer: sprd dpu_r5p0 check failed (ver=%#x cfg0=%#x sec=%#x mmu=%#x l0=%#x)\n",
++				    ver, cfg0, sec, mmu, l0addr);
++			}
++		}
++		return;
++	}
+ 	if (!gFlip || board == NULL || board->display.scanout_pipe == 0 || board->display.ctl0 == 0 || board->display.flip_region == 0 ||
+ 	    vinfo.v_physaddr == 0) {
+ 		return;
+@@ -1254,14 +1306,20 @@ IOMobileFramebuffer::pollFlipSettle(void)
+ {
+ 	MiniIOSurface * drop = NULL;
+ 
+-	if (fFlipQuiescing || fFlipLock == NULL || !fGraphics || fFlipCount == 0 || fCtlRegs == NULL) {
++	if (fFlipQuiescing || fFlipLock == NULL || !fGraphics || fFlipCount == 0 || (!fSprdDpu && fCtlRegs == NULL) || (fSprdDpu && fDpuRegs == NULL)) {
+ 		return false;
+ 	}
+ 	IOLockLock(fFlipLock);
+ 	if (fPending != FLIP_NONE || fPendingSurface != NULL) {
+-		hakios_mmio_watch("ctl0 CTL_FLUSH (pollFlipSettle)", fCtlPhys + CTL_FLUSH);
+-		const bool taken = (fCtlRegs[CTL_FLUSH / 4] & (1u << fFlipBit)) == 0;
+-		hakios_mmio_watch(NULL, 0);
++		bool taken;
++		if (fSprdDpu) {
++			taken = (fDpuRegs[0x1EC / 4] & 0x10u) != 0;
++			if (taken) { fDpuRegs[0x1E4 / 4] = 0x10u; }
++		} else {
++			hakios_mmio_watch("ctl0 CTL_FLUSH (pollFlipSettle)", fCtlPhys + CTL_FLUSH);
++			taken = (fCtlRegs[CTL_FLUSH / 4] & (1u << fFlipBit)) == 0;
++			hakios_mmio_watch(NULL, 0);
++		}
+ 		if (taken) {
+ 			if (fFrontSurface != NULL) {
+ 				OSDecrementAtomic((volatile SInt32 *) &fFrontSurface->shownReading);
+@@ -1297,9 +1355,14 @@ IOMobileFramebuffer::flipSettle(void)
+ 		bool taken = false;
+ 
+ 		for (uint32_t waited = 0; waited < 250 && !taken; waited++) {          /* (25 ms: three refreshes) */
+-			hakios_mmio_watch("ctl0 CTL_FLUSH (flipSettle)", fCtlPhys + CTL_FLUSH);
+-			taken = (fCtlRegs[CTL_FLUSH / 4] & (1u << fFlipBit)) == 0;
+-			hakios_mmio_watch(NULL, 0);
++			if (fSprdDpu) {
++				taken = (fDpuRegs[0x1EC / 4] & 0x10u) != 0;
++				if (taken) { fDpuRegs[0x1E4 / 4] = 0x10u; }
++			} else {
++				hakios_mmio_watch("ctl0 CTL_FLUSH (flipSettle)", fCtlPhys + CTL_FLUSH);
++				taken = (fCtlRegs[CTL_FLUSH / 4] & (1u << fFlipBit)) == 0;
++				hakios_mmio_watch(NULL, 0);
++			}
+ 			if (!taken) {
+ 				delay_for_interval(100, NSEC_PER_USEC);
+ 			}
+@@ -1328,6 +1391,27 @@ IOMobileFramebuffer::flipSettle(void)
+ 	}
+ 	/* the interface starved since the last look (its underrun): counted, and in the first frames after the first flips the
+ 	 * sign that the controller cannot fetch this kernel's memory -- flipping undone */
++	if (fSprdDpu) {
++		const uint32_t raw = fDpuRegs[0x1EC / 4];
++		if ((raw & 0x4u) != 0) {
++			fDpuRegs[0x1E4 / 4] = 0x4u;
++			fStatUnderruns++;
++			if (fFlipChecks < 30) {
++				IOLog("MiniIOMobileFramebuffer: sprd dpu_r5p0 ERR (raw=%#x) after %u flips: rolling back to 0x9e000000\n", raw, fFlipChecks);
++				fDpuRegs[0x30 / 4] = (uint32_t) fFlipPhys[0];
++				fDpuRegs[0x48 / 4] = fRowBytes / 4u;
++				__builtin_arm_dsb(0xf);
++				fDpuRegs[0x04 / 4] = fDpuRegs[0x04 / 4] | 0x4u;
++				__builtin_arm_dsb(0xf);
++				fBase = fFlipVirt[0];
++				fFlipCount = 0;
++				loader_screen_shown(0);
++				return;
++			}
++		}
++		fFlipChecks++;
++		return;
++	}
+ 	hakios_mmio_watch("intf INTR_STATUS (flipSettle)", fIntfPhys + INTF_INTR_STATUS);
+ 	const uint32_t intr = fIntfRegs != NULL ? fIntfRegs[INTF_INTR_STATUS / 4] : 0;
+ 	hakios_mmio_watch(NULL, 0);
+@@ -1385,8 +1469,18 @@ flushAddress(volatile uint32_t * pipe, volatile uint32_t * ctl, uint32_t pipePhy
+ void
+ IOMobileFramebuffer::flipShow(unsigned buffer)
+ {
+-	pipeUnscaled();
+-	flushAddress(fPipeRegs, fCtlRegs, fPipePhys, fCtlPhys, fFlipPhys[buffer], fFlipBit, fIntfIndex);
++	if (fSprdDpu) {
++		__builtin_arm_dsb(0xf);
++		fDpuRegs[0x1E4 / 4] = 0x10u;
++		fDpuRegs[0x30 / 4] = (uint32_t) fFlipPhys[buffer];
++		fDpuRegs[0x48 / 4] = fRowBytes / 4u;
++		__builtin_arm_dsb(0xf);
++		fDpuRegs[0x04 / 4] = fDpuRegs[0x04 / 4] | 0x4u;
++		__builtin_arm_dsb(0xf);
++	} else {
++		pipeUnscaled();
++		flushAddress(fPipeRegs, fCtlRegs, fPipePhys, fCtlPhys, fFlipPhys[buffer], fFlipBit, fIntfIndex);
++	}
+ 	if (!fFlipQuiescing && fFlipLock != NULL) {
+ 		IOLockLock(fFlipLock);
+ 	}
+@@ -1410,8 +1504,18 @@ IOMobileFramebuffer::flipShowSurface(MiniIOSurface * s, uint64_t address)
+ 		return;
+ 	}
+ 	OSIncrementAtomic((volatile SInt32 *) &held->shownReading);
+-	pipeScaled(held);
+-	flushAddress(fPipeRegs, fCtlRegs, fPipePhys, fCtlPhys, address, fFlipBit, fIntfIndex);
++	if (fSprdDpu) {
++		__builtin_arm_dsb(0xf);
++		fDpuRegs[0x1E4 / 4] = 0x10u;
++		fDpuRegs[0x30 / 4] = (uint32_t) address;
++		fDpuRegs[0x48 / 4] = held->info.bytesPerRow / 4u;
++		__builtin_arm_dsb(0xf);
++		fDpuRegs[0x04 / 4] = fDpuRegs[0x04 / 4] | 0x4u;
++		__builtin_arm_dsb(0xf);
++	} else {
++		pipeScaled(held);
++		flushAddress(fPipeRegs, fCtlRegs, fPipePhys, fCtlPhys, address, fFlipBit, fIntfIndex);
++	}
+ 	if (!fFlipQuiescing && fFlipLock != NULL) {
+ 		IOLockLock(fFlipLock);
+ 	}
+@@ -1431,6 +1535,8 @@ IOMobileFramebuffer::flipShowSurface(MiniIOSurface * s, uint64_t address)
+  * one piece for the controller (BGRA, its whole picture over the whole display), and nothing that reads the frame as
+  * drawn here (a recording, fb_diff; a video's layer of two planes is one more layer). Its address, or NULL.
+  */
++static uint32_t gScanMissSid, gScanMissWhy, gScanMissBpr;
++static uint64_t gScanMissPhys;
+ MiniIOSurface *
+ IOMobileFramebuffer::scanoutOf(const uint8_t * swap, MiniIOSurface ** surfaces, uint64_t * address)
+ {
+@@ -1438,24 +1544,37 @@ IOMobileFramebuffer::scanoutOf(const uint8_t * swap, MiniIOSurface ** surfaces,
+ 	int32_t src[4], dst[4];
+ 
+ 	if (!fScanoutOK || fRecBase != NULL || fDiff || s == NULL || swapWord(swap, SWAP_SURFACE(0)) == 0) {
+-		return NULL;
++		gScanMissWhy = 1; gScanMissSid = s ? s->sid : 0; return NULL;
+ 	}
+ 	for (unsigned layer = 1; layer < SWAP_LAYERS; layer++) {
+ 		if (swapWord(swap, SWAP_SURFACE(layer)) != 0) {
+-			return NULL;
++			gScanMissWhy = 2; gScanMissSid = s->sid; return NULL;
+ 		}
+ 	}
+ 	if (s->info.bytesPerElement != 4 || s->info.planeCount != 0) {
+-		return NULL;
++		gScanMissWhy = 3; gScanMissSid = s->sid; return NULL;
++	}
++	if (fSprdDpu && (s->info.width != fPanelWidth || s->info.height != fPanelHeight || (s->info.bytesPerRow & 3u) != 0)) {
++		gScanMissWhy = 4; gScanMissSid = s->sid; gScanMissBpr = s->info.bytesPerRow; return NULL;
+ 	}
+ 	memcpy(src, swap + SWAP_SOURCE(0), sizeof(src));
+ 	memcpy(dst, swap + SWAP_DEST(0), sizeof(dst));
+ 	if (!((src[2] <= 0 || src[3] <= 0) || (src[0] == 0 && src[1] == 0 && src[2] == (int32_t) s->info.width && src[3] == (int32_t) s->info.height)) ||
+ 	    !((dst[2] <= 0 || dst[3] <= 0) || (dst[0] == 0 && dst[1] == 0 && dst[2] == (int32_t) fWidth && dst[3] == (int32_t) fHeight))) {
+-		return NULL;
++		gScanMissWhy = 5; gScanMissSid = s->sid; return NULL;
+ 	}
+ 	*address = MiniIOSurfaceScanoutAddress(s);
+-	return *address != 0 && (*address & 63) == 0 ? s : NULL;
++	if (*address == 0 || (*address & 63) != 0) {
++		gScanMissWhy = 6; gScanMissSid = s->sid; gScanMissPhys = s->scanoutPhys; gScanMissBpr = s->info.bytesPerRow;
++		static unsigned scanMissLogs;
++		if (++scanMissLogs <= 6) {
++			IOLog("MiniIOMobileFramebuffer: scanout miss sid=%u phys=%#llx off=%u %ux%u bpr=%u\n",
++			    s->sid, (unsigned long long) s->scanoutPhys, s->info.offset,
++			    s->info.width, s->info.height, s->info.bytesPerRow);
++		}
++		return NULL;
++	}
++	return s;
+ }
+ 
+ /* Before the kernel gives the phone back to the loader: the frame on the panel put into the firmware's buffer, which is
+@@ -2178,6 +2297,9 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
+ 			fColumn[x] = (uint32_t) (sx + (int64_t) (x - px0) * sw / (px1 - px0));
+ 		}
+ 	}
++	if (!fFlipQuiescing) {
++		MiniIOSurfaceSyncForCPU(s);
++	}
+ 	job.pixels = s->pixels();
+ 	job.stride = s->info.bytesPerRow;
+ 	job.sx = sx;
+@@ -2777,7 +2899,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+ 		    fStatStale, fStatStaleShown);
+ 		if (fFlipCount != 0) {
+ 			IOLog("MiniIOMobileFramebuffer: flipping: %u frames shown by address, %u of them the window server's surfaces as they are "
+-			    "(scanout); %u flushes not taken in 25 ms; %u underruns\n", fStatFlips, fStatScanned, fStatFlushLate, fStatUnderruns);
++			    "(scanout); %u flushes not taken in 25 ms; %u underruns (slots=%u miss why=%u sid=%u phys=%#llx bpr=%u)\n", fStatFlips, fStatScanned, fStatFlushLate, fStatUnderruns, gScanSlotsMade, gScanMissWhy, gScanMissSid, (unsigned long long) gScanMissPhys, gScanMissBpr);
+ 			fStatFlips = fStatFlipsOver = fStatUnderruns = fStatScanned = fStatFlushLate = 0;
+ 		}
+ 		if (surfaces[0] != NULL) {
+diff --git a/iokit/Kernel/MiniIOSurface.cpp b/iokit/Kernel/MiniIOSurface.cpp
+index 2c882e7..eafaa0f 100644
+--- a/iokit/Kernel/MiniIOSurface.cpp
++++ b/iokit/Kernel/MiniIOSurface.cpp
+@@ -272,10 +272,13 @@ surfaceMemoryClear(thread_call_param_t unused0 __unused, thread_call_param_t unu
+ static uint32_t gScanoutWidth, gScanoutHeight;
+ static IOLock * gScanoutLock;
+ static struct {
+-	IOBufferMemoryDescriptor *      memory;
++	IOMemoryDescriptor *            memory;
++	IOMemoryMap *                   kmap;
++	uint8_t *                       kbase;
++	vm_size_t                       capacity;
+ 	uint64_t                        phys;
+ 	bool                            busy;
+-	bool                            lingering;     /* let go by its surface while somebody else still held the memory */
++	bool                            lingering;
+ } gScanoutSlot[SCANOUT_SLOTS];
+ 
+ static IOBufferMemoryDescriptor *
+@@ -420,7 +423,7 @@ MiniIOSurface::free(void)
+ 		memory->release();
+ 		memory = NULL;
+ 	} else if (memory != NULL) {
+-		surfaceMemoryBack(memory);
++		surfaceMemoryBack((IOBufferMemoryDescriptor *) memory);
+ 		memory = NULL;
+ 	}
+ 	OSObject::free();
+@@ -451,6 +454,9 @@ MiniIOSurfaceSetScanout(uint32_t width, uint32_t height)
+ 			break;
+ 		}
+ 		gScanoutSlot[i].memory = memory;
++		gScanoutSlot[i].kmap = NULL;
++		gScanoutSlot[i].kbase = (uint8_t *) memory->getBytesNoCopy();
++		gScanoutSlot[i].capacity = memory->getCapacity();
+ 		gScanoutSlot[i].phys = phys;
+ 		made++;
+ 	}
+@@ -461,6 +467,48 @@ MiniIOSurfaceSetScanout(uint32_t width, uint32_t height)
+ 	return made;
+ }
+ 
++unsigned
++MiniIOSurfaceSetScanoutPhys(uint32_t width, uint32_t height, uint64_t basePhys, uint64_t slotStride)
++{
++	const vm_size_t bytes = PAGE_SIZE + round_page(((width * 4 + 255) & ~255u) * (vm_size_t) height + 65536);
++	unsigned made = 0;
++
++	if (gScanoutLock != NULL || width == 0 || height == 0 || basePhys == 0 || bytes > slotStride) {
++		return 0;
++	}
++	gScanoutLock = IOLockAlloc();
++	for (unsigned i = 0; i < SCANOUT_SLOTS; i++) {
++		const uint64_t phys = basePhys + (uint64_t) i * slotStride;
++		if (phys + bytes > 0x100000000ULL) {
++			break;
++		}
++		IOMemoryDescriptor * md = IOMemoryDescriptor::withAddressRange(phys, bytes,
++		    kIODirectionInOut | kIOMemoryMapperNone, NULL);
++		if (md == NULL || md->prepare() != kIOReturnSuccess) {
++			OSSafeReleaseNULL(md);
++			break;
++		}
++		IOMemoryMap * kmap = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapCopybackCache);
++		if (kmap == NULL) {
++			md->complete();
++			md->release();
++			break;
++		}
++		gScanoutSlot[i].memory = md;
++		gScanoutSlot[i].kmap = kmap;
++		gScanoutSlot[i].kbase = (uint8_t *) kmap->getVirtualAddress();
++		gScanoutSlot[i].capacity = bytes;
++		gScanoutSlot[i].phys = phys;
++		made++;
++	}
++	IOLog("MiniIOSurface: scanout(phys): %u pieces of %lu KB below 4 GB at %#llx (stride %#llx) for %ux%u frames\n",
++	    made, (unsigned long) (bytes >> 10), (unsigned long long) gScanoutSlot[0].phys,
++	    (unsigned long long) slotStride, width, height);
++	gScanoutWidth = made != 0 ? width : 0;
++	gScanoutHeight = made != 0 ? height : 0;
++	return made;
++}
++
+ uint64_t
+ MiniIOSurfaceScanoutAddress(MiniIOSurface * surface)
+ {
+@@ -868,17 +916,18 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
+ 			}
+ 			for (unsigned i = 0; i < SCANOUT_SLOTS && s->memory == NULL; i++) {
+ 				if (gScanoutSlot[i].memory != NULL && !gScanoutSlot[i].busy &&
+-				    gScanoutSlot[i].memory->getCapacity() >= (vm_size_t) PAGE_SIZE + alloc) {
++				    gScanoutSlot[i].capacity >= (vm_size_t) PAGE_SIZE + alloc) {
+ 					gScanoutSlot[i].busy = true;
+ 					s->memory = gScanoutSlot[i].memory;
+ 					s->memory->retain();
+ 					s->scanoutPhys = gScanoutSlot[i].phys;
++					s->kbase = gScanoutSlot[i].kbase;
+ 				}
+ 			}
+ 			IOLockUnlock(gScanoutLock);
+-			if (s->memory != NULL) {
+-				bzero(s->memory->getBytesNoCopy(), (size_t) PAGE_SIZE + alloc);
+-				surfaceMemoryWriteBack(s->memory->getBytesNoCopy(), (vm_size_t) PAGE_SIZE + alloc);
++			if (s->memory != NULL && s->kbase != NULL) {
++				bzero(s->kbase, (size_t) PAGE_SIZE + alloc);
++				surfaceMemoryWriteBack(s->kbase, (vm_size_t) PAGE_SIZE + alloc);
+ 			}
+ 			IOLog("MiniIOSurface: a %ux%u frame of the window server's (%u bytes): %s (%#llx)\n", width, height, alloc,
+ 			    s->scanoutPhys != 0 ? "in one piece, for the display controller" : "no piece put aside free, as any other",
+@@ -899,7 +948,9 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
+ 		*error = kIOReturnNoMemory;
+ 		return NULL;
+ 	}
+-	s->kbase = (uint8_t *) s->memory->getBytesNoCopy();
++	if (s->kbase == NULL) {
++		s->kbase = (uint8_t *) ((IOBufferMemoryDescriptor *) s->memory)->getBytesNoCopy();
++	}
+ 	s->values = OSDictionary::withCapacity(4);
+ 	s->kpixels = s->kbase + PAGE_SIZE;
+ 	if (wrapped != NULL) {
+@@ -1528,7 +1579,7 @@ IOSurfaceRootUserClient::addRef(MiniIOSurface * surface)
+ 		fRefs = refs;
+ 		fRefCapacity = capacity;
+ 	}
+-	map = surface->memory->createMappingInTask(fTask, 0, kIOMapAnywhere);
++	map = surface->memory->createMappingInTask(fTask, 0, kIOMapAnywhere | (surface->scanoutPhys != 0 ? kIOMapCopybackCache : 0));
+ 	if (map == NULL) {
+ 		IOLog("MiniIOSurface: cannot map surface %u (%u bytes) into the client\n", surface->sid, surface->info.allocSize);
+ 		return NULL;
+@@ -3051,6 +3102,14 @@ surfaceSyncWithGPU(MiniIOSurface * s)
+ 	s->cpuSynced = fence;
+ }
+ 
++void
++MiniIOSurfaceSyncForCPU(MiniIOSurface * surface)
++{
++	if (surface != NULL) {
++		surfaceSyncWithGPU(surface);
++	}
++}
++
+ IOReturn
+ IOSurfaceRootUserClient::trapLock(void * p1, void * p2, void * p3, void * p4, void * p5, void * p6)
+ {
+diff --git a/iokit/Kernel/MiniIOSurface.h b/iokit/Kernel/MiniIOSurface.h
+index dab9c66..eca2f76 100644
+--- a/iokit/Kernel/MiniIOSurface.h
++++ b/iokit/Kernel/MiniIOSurface.h
+@@ -115,7 +115,7 @@ class MiniIOSurface : public OSObject
+ public:
+ 	uint32_t                        sid;
+ 	uint32_t                        holders;        /* clients, send rights, kernel users */
+-	IOBufferMemoryDescriptor *      memory;         /* one page of shared state, then the pixels */
++	IOMemoryDescriptor *      memory;         /* one page of shared state, then the pixels */
+ 	uint8_t *                       kbase;          /* the same, in the kernel */
+ 	/*
+ 	 * ... unless the surface was made around memory its maker has already (IOSurfaceAddress):
+@@ -241,6 +241,8 @@ void            MiniIOSurfaceDrop(MiniIOSurface * surface);
+  * scanout) -- no copy of the frame by the processor. 0 x 0: none such.
+  */
+ unsigned        MiniIOSurfaceSetScanout(uint32_t width, uint32_t height);
++unsigned        MiniIOSurfaceSetScanoutPhys(uint32_t width, uint32_t height, uint64_t basePhys, uint64_t slotStride);
++void            MiniIOSurfaceSyncForCPU(MiniIOSurface * surface);
+ /* where the display controller fetches SURFACE's first pixel from, or 0 when it cannot (not such a surface) */
+ uint64_t        MiniIOSurfaceScanoutAddress(MiniIOSurface * surface);
+ /* A Mach send right for the surface in the task (what IOSurfaceCreateMachPort gives); 0 on failure. */
+diff --git a/osfmk/arm64/loader_return.c b/osfmk/arm64/loader_return.c
+index 3e45a22..c90221b 100644
+--- a/osfmk/arm64/loader_return.c
++++ b/osfmk/arm64/loader_return.c
+@@ -44,6 +44,7 @@ extern void gic_v3_irq_cpu_shutdown(void);
+ #endif
+ 
+ void loader_log_putc(char c);
++extern void rmx3511_pstore_putc(char c);
+ void loader_return(void);
+ extern void hakios_adreno_quiesce(void);
+ extern void hakios_adreno_stop(void);
+@@ -60,6 +61,7 @@ extern void hakios_imu_quiesce(void);
+ extern void hakios_goodix_quiesce(void);
+ extern void hakios_fts_quiesce(void);
+ extern void hakios_ft5x06_quiesce(void);
++extern void hakios_rmx3511_input_quiesce(void);
+ extern void hakios_torch_quiesce(void);
+ extern void hakios_bt_wcn6750_quiesce(void);
+ extern void hakios_backlight_quiesce(void);
+@@ -331,6 +333,7 @@ loader_log_line(const char *line)
+ static void
+ loader_log_put_locked(char c)
+ {
++	rmx3511_pstore_putc(c);
+ 	if (!loader_log_linear && !loader_keep_replaying) {
+ 		loader_keep_char(c);
+ 	}
+@@ -627,6 +630,7 @@ loader_return(void)
+ 	hakios_goodix_quiesce();       /* the Goodix touch controller's polling stopped, the chip powered down, if it was powered up */
+ 	hakios_fts_quiesce();          /* the FocalTech touch controller's polling stopped and the chip powered off, likewise */
+ 	hakios_ft5x06_quiesce();       /* ... and the one on I2C, its bus's pins given back as they were found */
++	hakios_rmx3511_input_quiesce();
+ 	hakios_torch_quiesce();        /* the flashlight off, if it was lit */
+ 	hakios_backlight_quiesce();     /* the panel's light back where the loader expects it */
+ 	hakios_display_quiesce();       /* the panel back on the firmware's framebuffer, the frame on it copied there (flipping) */
+diff --git a/osfmk/arm64/rmx3511_pstore.c b/osfmk/arm64/rmx3511_pstore.c
+new file mode 100644
+index 0000000..7eba9d3
+--- /dev/null
++++ b/osfmk/arm64/rmx3511_pstore.c
+@@ -0,0 +1,251 @@
++/*
++ * RMX3511 (Unisoc T616 / ums9230) persistent RAM console (ramoops / pstore).
++ *
++ * Writes XNU console, kprintf, loader_log, and panic characters to the Linux
++ * reserved-memory ramoops console zone at 0xfffb0000 (size 0x8000, ecc-size 0)
++ * so full XNU boot and crash logs can be read from Android /sys/fs/pstore/.
++ */
++
++#include <mach/mach_types.h>
++#include <machine/atomic.h>
++#include <kern/startup.h>
++#include <arm/machine_routines.h>
++#include <arm64/proc_reg.h>
++#include <pexpert/device_tree.h>
++#include <pexpert/pexpert.h>
++#include <string.h>
++
++#define RMX3511_RAMOOPS_CONSOLE_PA 0xfffb0000ULL
++#define RMX3511_RAMOOPS_CONSOLE_SZ 0x8000U
++#define PERSISTENT_RAM_SIG         0x43474244U /* "DBGC" */
++#define RAMOOPS_DATA_CAP           (RMX3511_RAMOOPS_CONSOLE_SZ - 12U)
++
++struct persistent_ram_buffer {
++	uint32_t sig;
++	uint32_t start;
++	uint32_t size;
++	uint8_t  data[RAMOOPS_DATA_CAP];
++};
++
++_Static_assert(sizeof(struct persistent_ram_buffer) == RMX3511_RAMOOPS_CONSOLE_SZ,
++    "persistent_ram_buffer must match 0x8000 ramoops console zone");
++
++void rmx3511_pstore_putc(char c);
++
++static volatile struct persistent_ram_buffer *pstore_prz;
++static bool     pstore_disabled;
++static uint32_t pstore_lock;
++static bool     pstore_lock_broken;
++
++static uint8_t  early_buf[RAMOOPS_DATA_CAP];
++static uint32_t early_start;
++static uint32_t early_size;
++
++static bool
++pstore_lock_take(void)
++{
++	uint32_t me = (uint32_t)(__builtin_arm_rsr64("MPIDR_EL1") & 0xffffffU) + 1U;
++	uint32_t tries = os_atomic_load(&pstore_lock_broken, relaxed) ? 1U : 10000000U;
++
++	if (os_atomic_load(&pstore_lock, relaxed) == me) {
++		return false;
++	}
++	for (uint32_t i = 0; i < tries; i++) {
++		if (os_atomic_cmpxchg(&pstore_lock, 0U, me, acquire)) {
++			return true;
++		}
++	}
++	os_atomic_xchg(&pstore_lock_broken, true, relaxed);
++	return false;
++}
++
++static inline void
++pstore_prz_write_locked(volatile struct persistent_ram_buffer *prz, char c)
++{
++	uint32_t old_start = prz->start;
++	uint32_t old_size = prz->size;
++	uint32_t next_start;
++
++	if (old_start >= RAMOOPS_DATA_CAP) {
++		old_start = 0U;
++	}
++	prz->data[old_start] = (uint8_t)c;
++	__asm__ volatile("dmb ishst" ::: "memory");
++
++	next_start = old_start + 1U;
++	if (next_start >= RAMOOPS_DATA_CAP) {
++		next_start = 0U;
++	}
++	if (old_size < RAMOOPS_DATA_CAP) {
++		prz->size = old_size + 1U;
++	}
++	prz->start = next_start;
++	__asm__ volatile("dsb st" ::: "memory");
++}
++
++static inline void
++pstore_early_write_locked(char c)
++{
++	early_buf[early_start] = (uint8_t)c;
++	if (++early_start >= RAMOOPS_DATA_CAP) {
++		early_start = 0U;
++	}
++	if (early_size < RAMOOPS_DATA_CAP) {
++		early_size++;
++	}
++}
++
++static const char pstore_drop_prefix[] = "CoreData: ";
++static uint8_t pstore_line_state;
++static uint8_t pstore_prefix_len;
++
++static inline void
++pstore_emit_locked(char c)
++{
++        if (pstore_prz != NULL) {
++                pstore_prz_write_locked(pstore_prz, c);
++        } else {
++                pstore_early_write_locked(c);
++        }
++}
++
++static inline void
++pstore_filter_write_locked(char c)
++{
++        if (pstore_line_state == 2U) {
++                if (c == 0x0a) {
++                        pstore_line_state = 0U;
++                        pstore_prefix_len = 0U;
++                }
++                return;
++        }
++        if (pstore_line_state == 1U) {
++                pstore_emit_locked(c);
++                if (c == 0x0a) {
++                        pstore_line_state = 0U;
++                        pstore_prefix_len = 0U;
++                }
++                return;
++        }
++        if (c == pstore_drop_prefix[pstore_prefix_len]) {
++                pstore_prefix_len++;
++                if (pstore_prefix_len == sizeof(pstore_drop_prefix) - 1U) {
++                        pstore_line_state = 2U;
++                        pstore_prefix_len = 0U;
++                }
++                return;
++        }
++        for (uint8_t i = 0; i < pstore_prefix_len; i++) {
++                pstore_emit_locked(pstore_drop_prefix[i]);
++        }
++        pstore_emit_locked(c);
++        pstore_prefix_len = 0U;
++        pstore_line_state = (c == 0x0a) ? 0U : 1U;
++}
++
++void
++rmx3511_pstore_putc(char c)
++{
++        uint64_t daif;
++        bool locked;
++
++        if (pstore_disabled || c == 0x0d || c == 0x00) {
++                return;
++        }
++
++        daif = __builtin_arm_rsr64("DAIF");
++        __builtin_arm_wsr("DAIFSet", DAIFSC_IRQF | DAIFSC_FIQF);
++        locked = pstore_lock_take();
++
++        if (locked) {
++                pstore_filter_write_locked(c);
++                os_atomic_store(&pstore_lock, 0U, release);
++        } else {
++                pstore_emit_locked(c);
++        }
++        __builtin_arm_wsr64("DAIF", daif);
++}
++
++__startup_func
++static void
++rmx3511_pstore_init(void)
++{
++	DTEntry entry = NULL;
++	const void *prop = NULL;
++	unsigned int prop_len = 0;
++	vm_offset_t va;
++	volatile struct persistent_ram_buffer *prz;
++	uint64_t daif;
++	bool locked;
++
++	bool is_rmx3511 = false;
++	if (SecureDTLookupEntry(NULL, "/chosen", &entry) == kSuccess &&
++	    SecureDTGetProperty(entry, "darwin-board", &prop, &prop_len) == kSuccess &&
++	    prop_len >= 7 && memcmp(prop, "rmx3511", 7) == 0) {
++		is_rmx3511 = true;
++	} else if (SecureDTFindEntry("name", "product", &entry) == kSuccess &&
++	    SecureDTGetProperty(entry, "product-name", &prop, &prop_len) == kSuccess &&
++	    prop_len >= 7 && memcmp(prop, "RMX3511", 7) == 0) {
++		is_rmx3511 = true;
++	}
++	if (!is_rmx3511) {
++		pstore_disabled = true;
++		return;
++	}
++
++	va = ml_io_map_wcomb(RMX3511_RAMOOPS_CONSOLE_PA, RMX3511_RAMOOPS_CONSOLE_SZ);
++	if (va == 0) {
++		pstore_disabled = true;
++		return;
++	}
++
++	prz = (volatile struct persistent_ram_buffer *)va;
++
++	daif = __builtin_arm_rsr64("DAIF");
++	__builtin_arm_wsr("DAIFSet", DAIFSC_IRQF | DAIFSC_FIQF);
++	locked = pstore_lock_take();
++
++	prz->sig = 0U;
++	prz->start = 0U;
++	prz->size = 0U;
++	__asm__ volatile("dmb ishst" ::: "memory");
++	prz->sig = PERSISTENT_RAM_SIG;
++	__asm__ volatile("dsb st" ::: "memory");
++
++	if (early_size == RAMOOPS_DATA_CAP) {
++		for (uint32_t i = early_start; i < RAMOOPS_DATA_CAP; i++) {
++			pstore_prz_write_locked(prz, (char)early_buf[i]);
++		}
++		for (uint32_t i = 0; i < early_start; i++) {
++			pstore_prz_write_locked(prz, (char)early_buf[i]);
++		}
++	} else {
++		for (uint32_t i = 0; i < early_size; i++) {
++			pstore_prz_write_locked(prz, (char)early_buf[i]);
++		}
++	}
++
++	pstore_prz = prz;
++	__asm__ volatile("dsb sy" ::: "memory");
++
++	if (locked) {
++		os_atomic_store(&pstore_lock, 0U, release);
++	}
++	__builtin_arm_wsr64("DAIF", daif);
++
++	if (SecureDTLookupEntry(NULL, "/chosen", &entry) == kSuccess &&
++	    SecureDTGetProperty(entry, "rmx3511,ufs-probe", &prop, &prop_len) == kSuccess &&
++	    prop_len >= 11U * sizeof(uint32_t)) {
++		const uint32_t *u = (const uint32_t *)prop;
++		char line[220];
++		int n = snprintf(line, sizeof(line),
++		    "[rmx3511-ufs] aon=0x%x apb=0x%x ahb=0x%x cap=0x%x ver=0x%x hcs=0x%x hce=0x%x rsr=0x%x dbr=0x%x ba=0x%x:%x\n",
++		    u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7], u[8], u[10], u[9]);
++		if (n > 0) {
++			for (int i = 0; i < n && i < (int)sizeof(line); i++) {
++				rmx3511_pstore_putc(line[i]);
++			}
++		}
++	}
++}
++STARTUP(KMEM, STARTUP_RANK_LAST, rmx3511_pstore_init);
+diff --git a/osfmk/conf/files.arm64 b/osfmk/conf/files.arm64
+index 9aeffd5..1b81a54 100644
+--- a/osfmk/conf/files.arm64
++++ b/osfmk/conf/files.arm64
+@@ -126,6 +126,7 @@ osfmk/arm/counter.c	standard
+ osfmk/arm64/kernelsupport.c	standard
+ osfmk/arm64/generic_arm64_support.c	optional nos_arm_asm
+ osfmk/arm64/loader_return.c	optional nos_arm_asm
++osfmk/arm64/rmx3511_pstore.c	standard
+ osfmk/arm64/user_exception_trace.c	standard
+ osfmk/arm64/gic_v3_irq.c	optional nos_arm_asm
+ osfmk/arm64/psci_smp.c	optional nos_arm_asm
+diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
+index 62dee7e..bd6d8bb 100644
+--- a/osfmk/console/video_console.c
++++ b/osfmk/console/video_console.c
+@@ -1230,6 +1230,12 @@ gc_update_color(int color, boolean_t fore)
+ void
+ vcputc_options(char c, __unused bool poll)
+ {
++#if defined(__arm64__)
++	if (c != '\r') {
++		extern void rmx3511_pstore_putc(char);
++		rmx3511_pstore_putc(c);
++	}
++#endif
+ 	if (gc_initialized && gc_enabled) {
+ 		VCPUTC_LOCK_LOCK();
+ 		if (gc_enabled) {
+diff --git a/osfmk/ipc/ipc_policy.c b/osfmk/ipc/ipc_policy.c
+index 75b3536..628a24b 100644
+--- a/osfmk/ipc/ipc_policy.c
++++ b/osfmk/ipc/ipc_policy.c
+@@ -612,7 +612,8 @@ ipc_validate_local_port(
+ 		}
+ 	}
+ 
+-	if (policy_violation != IPC_SEC_POLICY_NONE) {
++	if (policy_violation != IPC_SEC_POLICY_NONE &&
++	    ipc_sec_is_policy_enforced(policy_violation)) {
+ 		ipc_triage_policy_violation_and_expect_deny(
+ 			policy_violation,
+ 			current_space(),
+diff --git a/osfmk/kern/ipc_tt.c b/osfmk/kern/ipc_tt.c
+index a555ffa..c766379 100644
+--- a/osfmk/kern/ipc_tt.c
++++ b/osfmk/kern/ipc_tt.c
+@@ -82,6 +82,7 @@
+ #include <mach/memory_object_types.h>
+ #include <mach/mach_traps.h>
+ #include <mach/task_server.h>
++#include <mach/message.h>
+ #include <mach/thread_act_server.h>
+ #include <mach/mach_host_server.h>
+ #include <mach/host_priv_server.h>
+@@ -2273,6 +2274,69 @@ _kernelrpc_mach_ports_lookup3(
+ 	return KERN_SUCCESS;
+ }
+ 
++kern_return_t
++mach_ports_register(
++	task_t                  task,
++	mach_port_array_t       memory,
++	mach_msg_type_number_t  portsCnt)
++{
++	ipc_port_t ports[TASK_PORT_REGISTER_MAX] = { IP_NULL, IP_NULL, IP_NULL };
++	kern_return_t kr;
++
++	if (task == TASK_NULL || portsCnt > TASK_PORT_REGISTER_MAX ||
++	    (portsCnt > 0 && memory == NULL)) {
++		return KERN_INVALID_ARGUMENT;
++	}
++
++	for (mach_msg_type_number_t i = 0; i < portsCnt; i++) {
++		ports[i] = memory[i].port;
++	}
++
++	kr = _kernelrpc_mach_ports_register3(task, ports[0], ports[1], ports[2]);
++	if (kr != KERN_SUCCESS) {
++		return kr;
++	}
++
++	if (portsCnt > 0) {
++		mach_port_array_free(memory, portsCnt);
++	}
++	return KERN_SUCCESS;
++}
++
++kern_return_t
++mach_ports_lookup(
++	task_t                  task,
++	mach_port_array_t      *portsp,
++	mach_msg_type_number_t *portsCnt)
++{
++	ipc_port_t ports[TASK_PORT_REGISTER_MAX] = { IP_NULL, IP_NULL, IP_NULL };
++	mach_port_array_t memory;
++	kern_return_t kr;
++
++	if (task == TASK_NULL) {
++		return KERN_INVALID_ARGUMENT;
++	}
++
++	memory = mach_port_array_alloc(TASK_PORT_REGISTER_MAX, Z_WAITOK);
++	if (memory == NULL) {
++		return KERN_RESOURCE_SHORTAGE;
++	}
++
++	kr = _kernelrpc_mach_ports_lookup3(task, &ports[0], &ports[1], &ports[2]);
++	if (kr != KERN_SUCCESS) {
++		mach_port_array_free(memory, TASK_PORT_REGISTER_MAX);
++		return kr;
++	}
++
++	for (int i = 0; i < TASK_PORT_REGISTER_MAX; i++) {
++		memory[i].port = ports[i];
++	}
++
++	*portsp = memory;
++	*portsCnt = TASK_PORT_REGISTER_MAX;
++	return KERN_SUCCESS;
++}
++
+ static kern_return_t
+ task_conversion_eval_internal(
+ 	task_t             caller,
+diff --git a/osfmk/mach/task.defs b/osfmk/mach/task.defs
+index f344980..7836d42 100644
+--- a/osfmk/mach/task.defs
++++ b/osfmk/mach/task.defs
+@@ -132,7 +132,7 @@ task_threads(
+  *	Stash a handful of ports for the target task; child
+  *	tasks inherit this stash at task_create time.
+  */
+-#if LIBSYSCALL_INTERFACE
++#if LIBSYSCALL_INTERFACE || defined(KERNEL_SERVER)
+ routine	mach_ports_register(
+ 		target_task	: task_t;
+ 		init_port_set	: mach_port_array_t =
+@@ -148,7 +148,7 @@ routine	_kernelrpc_mach_ports_register3(
+ /*
+  *	Retrieve the stashed ports for the target task.
+  */
+-#if LIBSYSCALL_INTERFACE
++#if LIBSYSCALL_INTERFACE || defined(KERNEL_SERVER)
+ routine	mach_ports_lookup(
+ 		target_task	: task_t;
+ 	out	init_port_set	: mach_port_array_t =

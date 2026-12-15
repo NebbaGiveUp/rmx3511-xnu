@@ -186,4 +186,18 @@ for i, line in enumerate(lines):
         break
 assert did_sc_reg, "install summary line not found"
 
+# 9. In target_to_surface(), use kIOSurfaceLockAvoidSync (2u) for GPU-rendered seed bumps
+in_tts = False
+tts_patched = 0
+for i, line in enumerate(lines):
+    if line.startswith("target_to_surface("):
+        in_tts = True
+    elif in_tts and line.startswith("}"):
+        in_tts = False
+    elif in_tts and ("IOSurfaceLock(surface, 0, NULL)" in line or "IOSurfaceUnlock(surface, 0, NULL)" in line):
+        if tts_patched < 4:
+            lines[i] = line.replace("(surface, 0, NULL)", "(surface, 2u, NULL)")
+            tts_patched += 1
+assert tts_patched == 4, f"expected 4 lock/unlock replacements in target_to_surface, got {tts_patched}"
+
 pathlib.Path(sys.argv[2]).write_text("".join(lines), encoding="utf-8")
